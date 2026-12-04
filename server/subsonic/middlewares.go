@@ -164,21 +164,7 @@ func authenticate(ds model.DataStore) func(next http.Handler) http.Handler {
 					}
 				}
 
-				if pass != "" {
-					usr, err = server.ValidateLogin(ctx, ds.User(), username, pass)
-					if err == nil && usr == nil {
-						// The password failed. Load the user anyway, so an API key sent as the password can still be tried.
-						usr, err = ds.User().FindByUsername(ctx, username)
-						if err == nil {
-							err = model.ErrInvalidAuth
-						}
-					}
-				} else {
-					usr, err = ds.User().FindByUsernameWithPassword(ctx, username)
-					if err == nil {
-						err = validateCredentials(usr, pass, token, salt, jwt)
-					}
-				}
+				usr, err = credentialLogin(ctx, ds, username, pass, token, salt, jwt)
 				if errors.Is(err, model.ErrInvalidAuth) && pass != "" && jwt == "" {
 					keyPlayer, err = playerFromPasswordKey(ctx, ds, usr, pass)
 				}
@@ -251,8 +237,7 @@ func authenticateAPIKey(ctx context.Context, ds model.DataStore, limiter *authLi
 
 // playerFromPasswordKey lets clients that only have a password field log in with an API key.
 // It returns ErrInvalidAuth when pass is not a key of usr, so only real failures skip the limiter count.
-func playerFromPasswordKey(ctx context.Context, ds model.DataStore, usr *model.User, pass string) (*model.Player, error) {
-	key := decodePassword(pass)
+func playerFromPasswordKey(ctx context.Context, ds model.DataStore, usr *model.User, key string) (*model.Player, error) {
 	if !strings.HasPrefix(key, consts.APIKeyPrefix) {
 		return nil, model.ErrInvalidAuth
 	}
@@ -289,32 +274,57 @@ func adminOnly(next http.Handler) http.Handler {
 	})
 }
 
-func validateCredentials(user *model.User, pass, token, salt, jwt string) error {
-	valid := false
+func credentialLogin(ctx context.Context, ds model.DataStore, username, pass, token, salt, jwt string) (*model.User, error) {
+	repo := ds.User()
+	if jwt != "" {
+		user, err := repo.FindByUsername(ctx, username)
+		if err != nil {
+			return nil, err
+		}
+		return user, validateCredentials(ctx, ds, user, "", "", "", jwt)
+	}
 
+	user, err := repo.FindByUsernameWithPassword(ctx, username)
+	if err != nil {
+		return nil, err
+	}
+	if err := validateCredentials(ctx, ds, user, pass, token, salt, ""); err != nil {
+		return user, err
+	}
+	if pass != "" {
+		if err := repo.UpdateLastLoginAt(ctx, user.ID); err != nil {
+			log.Error(ctx, "Could not update LastLoginAt", "user", username, err)
+		}
+	}
+	return user, nil
+}
+
+func validateCredentials(ctx context.Context, ds model.DataStore, user *model.User, pass, token, salt, jwt string) error {
 	switch {
 	case jwt != "":
 		claims, err := auth.Validate(jwt)
-		valid = err == nil &&
-			claims.Subject == user.UserName &&
-			auth.CheckClaims(claims, *user, auth.AudienceSubsonic) == nil
-	case pass != "":
-		// Empty stored password (LDAP users post-ClearPassword, mid-migration
-		// rows, etc.) must never be a valid credential — the comparison
-		// `"" == ""` would otherwise succeed.
-		valid = user.Password != "" && decodePassword(pass) == user.Password
-	case token != "":
-		if user.Password == "" {
-			break
+		if err != nil || claims.Subject != user.UserName || auth.CheckClaims(claims, *user, auth.AudienceSubsonic) != nil {
+			return model.ErrInvalidAuth
 		}
-		t := fmt.Sprintf("%x", md5.Sum([]byte(user.Password+salt)))
-		valid = t == token
-	}
-
-	if !valid {
+		if claims.AppPasswordID != "" {
+			ap, err := ds.AppPassword().Get(ctx, claims.AppPasswordID)
+			if err != nil || !ap.IsActive() || ap.UserID != user.ID {
+				return model.ErrInvalidAuth
+			}
+		}
+		return nil
+	case user.IsLDAP() || user.Password == "":
 		return model.ErrInvalidAuth
+	case pass != "":
+		if pass == user.Password {
+			return nil
+		}
+	case token != "":
+		if fmt.Sprintf("%x", md5.Sum([]byte(user.Password+salt))) == token {
+			return nil
+		}
 	}
-	return nil
+	return model.ErrInvalidAuth
 }
 
 // appPasswordLogin matches the password or salt+token of the request against the user's active

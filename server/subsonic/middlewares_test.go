@@ -196,6 +196,13 @@ var _ = Describe("Middlewares", func() {
 				Expect(w.Body.String()).To(ContainSubstring(`code="40"`))
 				Expect(next.called).To(BeFalse())
 			})
+
+			It("authenticates a hex-encoded password", func() {
+				r := newGetRequest("u=admin", "p=enc:"+hex.EncodeToString([]byte("wordpass")))
+				authenticate(ds)(next).ServeHTTP(w, r)
+
+				Expect(next.called).To(BeTrue())
+			})
 		})
 
 		When("using token authentication", func() {
@@ -227,6 +234,56 @@ var _ = Describe("Middlewares", func() {
 				r := newGetRequest("u=NON_EXISTENT_USER", "t="+token, "s="+salt)
 				cp := authenticate(ds)(next)
 				cp.ServeHTTP(w, r)
+
+				Expect(w.Body.String()).To(ContainSubstring(`code="40"`))
+				Expect(next.called).To(BeFalse())
+			})
+
+			It("uses the JWT when a password is also supplied", func() {
+				usr, err := ds.User().FindByUsername(ctx, "admin")
+				Expect(err).NotTo(HaveOccurred())
+				token, err := auth.CreateToken(usr)
+				Expect(err).NotTo(HaveOccurred())
+
+				authenticate(ds)(next).ServeHTTP(w, newGetRequest("u=admin", "p=wrong-password", "jwt="+token))
+
+				Expect(next.called).To(BeTrue())
+			})
+
+			It("rejects an invalid JWT even when a valid password is supplied", func() {
+				authenticate(ds)(next).ServeHTTP(w, newGetRequest("u=admin", "p=wordpass", "jwt=INVALID_TOKEN"))
+
+				Expect(w.Body.String()).To(ContainSubstring(`code="40"`))
+				Expect(next.called).To(BeFalse())
+			})
+
+			It("rejects a JWT after its backing app password is revoked", func() {
+				usr, err := ds.User().FindByUsername(ctx, "admin")
+				Expect(err).NotTo(HaveOccurred())
+				ap := &model.AppPassword{UserID: usr.ID, Name: "Device", NewPassword: "secret"}
+				Expect(ds.AppPassword().Put(ctx, ap)).To(Succeed())
+				token, err := auth.CreateTokenWithAppPassword(usr, ap.ID, ap.Name)
+				Expect(err).NotTo(HaveOccurred())
+				handler := authenticate(ds)(next)
+				handler.ServeHTTP(w, newGetRequest("u=admin", "jwt="+token))
+				Expect(next.called).To(BeTrue())
+
+				Expect(ds.AppPassword().Revoke(ctx, ap.ID)).To(Succeed())
+				rejected := &mockHandler{}
+				w = httptest.NewRecorder()
+				authenticate(ds)(rejected).ServeHTTP(w, newGetRequest("u=admin", "jwt="+token))
+
+				Expect(w.Body.String()).To(ContainSubstring(`code="40"`))
+				Expect(rejected.called).To(BeFalse())
+			})
+
+			It("rejects a JWT with a missing backing app password", func() {
+				usr, err := ds.User().FindByUsername(ctx, "admin")
+				Expect(err).NotTo(HaveOccurred())
+				token, err := auth.CreateTokenWithAppPassword(usr, "missing", "Device")
+				Expect(err).NotTo(HaveOccurred())
+
+				authenticate(ds)(next).ServeHTTP(w, newGetRequest("u=admin", "jwt="+token))
 
 				Expect(w.Body.String()).To(ContainSubstring(`code="40"`))
 				Expect(next.called).To(BeFalse())
@@ -397,6 +454,14 @@ var _ = Describe("Middlewares", func() {
 					serve("u=admin", "p=enc:"+hex.EncodeToString([]byte(key)))
 
 					Expect(next.called).To(BeTrue())
+				})
+
+				It("decodes the password only once", func() {
+					encoded := "enc:" + hex.EncodeToString([]byte(key))
+					serve("u=admin", "p=enc:"+hex.EncodeToString([]byte(encoded)))
+
+					Expect(w.Body.String()).To(ContainSubstring(`code="40"`))
+					Expect(next.called).To(BeFalse())
 				})
 
 				It("still accepts a real password that starts with the key prefix", func() {
@@ -799,31 +864,24 @@ var _ = Describe("Middlewares", func() {
 
 		Context("Plaintext password", func() {
 			It("authenticates with plaintext password ", func() {
-				err := validateCredentials(usr, "wordpass", "", "", "")
+				err := validateCredentials(ctx, ds, usr, "wordpass", "", "", "")
 				Expect(err).NotTo(HaveOccurred())
 			})
 
 			It("fails authentication with wrong password", func() {
-				err := validateCredentials(usr, "INVALID", "", "", "")
+				err := validateCredentials(ctx, ds, usr, "INVALID", "", "", "")
 				Expect(err).To(MatchError(model.ErrInvalidAuth))
-			})
-		})
-
-		Context("Encoded password", func() {
-			It("authenticates with simple encoded password ", func() {
-				err := validateCredentials(usr, "enc:776f726470617373", "", "", "")
-				Expect(err).NotTo(HaveOccurred())
 			})
 		})
 
 		Context("Token based authentication", func() {
 			It("authenticates with token based authentication", func() {
-				err := validateCredentials(usr, "", "23b342970e25c7928831c3317edd0b67", "retnlmjetrymazgkt", "")
+				err := validateCredentials(ctx, ds, usr, "", "23b342970e25c7928831c3317edd0b67", "retnlmjetrymazgkt", "")
 				Expect(err).NotTo(HaveOccurred())
 			})
 
 			It("fails if salt is missing", func() {
-				err := validateCredentials(usr, "", "23b342970e25c7928831c3317edd0b67", "", "")
+				err := validateCredentials(ctx, ds, usr, "", "23b342970e25c7928831c3317edd0b67", "", "")
 				Expect(err).To(MatchError(model.ErrInvalidAuth))
 			})
 		})
@@ -843,20 +901,20 @@ var _ = Describe("Middlewares", func() {
 			})
 
 			It("authenticates with JWT token based authentication", func() {
-				err := validateCredentials(usr, "", "", "", validToken)
+				err := validateCredentials(ctx, ds, usr, "", "", "", validToken)
 
 				Expect(err).NotTo(HaveOccurred())
 			})
 
 			It("fails if JWT token is invalid", func() {
-				err := validateCredentials(usr, "", "", "", "invalid.token")
+				err := validateCredentials(ctx, ds, usr, "", "", "", "invalid.token")
 				Expect(err).To(MatchError(model.ErrInvalidAuth))
 			})
 
 			It("fails if JWT token sub is different than username", func() {
 				u := &model.User{UserName: "hacker"}
 				validToken, _ = auth.CreateToken(u)
-				err := validateCredentials(usr, "", "", "", validToken)
+				err := validateCredentials(ctx, ds, usr, "", "", "", validToken)
 				Expect(err).To(MatchError(model.ErrInvalidAuth))
 			})
 		})
@@ -873,20 +931,20 @@ var _ = Describe("Middlewares", func() {
 			It("accepts an unscoped session token", func() {
 				tokenStr, err := auth.CreateToken(usr)
 				Expect(err).ToNot(HaveOccurred())
-				Expect(validateCredentials(usr, "", "", "", tokenStr)).To(Succeed())
+				Expect(validateCredentials(ctx, ds, usr, "", "", "", tokenStr)).To(Succeed())
 			})
 
 			It("rejects a jellyfin-scoped token", func() {
 				tokenStr, err := auth.CreateAPIToken(usr, auth.AudienceJellyfin)
 				Expect(err).ToNot(HaveOccurred())
-				Expect(validateCredentials(usr, "", "", "", tokenStr)).To(MatchError(model.ErrInvalidAuth))
+				Expect(validateCredentials(ctx, ds, usr, "", "", "", tokenStr)).To(MatchError(model.ErrInvalidAuth))
 			})
 
 			It("rejects a token with a stale epoch", func() {
 				tokenStr, err := auth.CreateToken(usr)
 				Expect(err).ToNot(HaveOccurred())
 				usr.TokenEpoch = 2
-				Expect(validateCredentials(usr, "", "", "", tokenStr)).To(MatchError(model.ErrInvalidAuth))
+				Expect(validateCredentials(ctx, ds, usr, "", "", "", tokenStr)).To(MatchError(model.ErrInvalidAuth))
 			})
 		})
 	})

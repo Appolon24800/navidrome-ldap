@@ -17,6 +17,18 @@ var _ = Describe("LDAP options", func() {
 		DeferCleanup(conf.PanicOnLogFatal())
 	})
 
+	DescribeTable("rejects unsafe LDAP configurations at startup",
+		func(key, value, message string) {
+			viper.Set("ldap.host", "ldaps://directory.example.org")
+			viper.Set(key, value)
+			Expect(func() { conf.Load(true) }).To(PanicWith(ContainSubstring(message)))
+		},
+		Entry("unsupported URL scheme", "ldap.host", "ldapi:///socket", "ND_LDAP_HOST"),
+		Entry("StartTLS with LDAPS", "ldap.starttls", "true", "ND_LDAP_STARTTLS"),
+		Entry("disabled timeout", "ldap.timeout", "0s", "ND_LDAP_TIMEOUT"),
+		Entry("search filter without username", "ldap.searchfilter", "(uid=*)", "ND_LDAP_SEARCHFILTER"),
+	)
+
 	Describe("validateLDAPAdminFilter", func() {
 		// The validators are methods, so they run on a copy of the published options.
 		setAdminFilter := func(filter string) *conf.Options {

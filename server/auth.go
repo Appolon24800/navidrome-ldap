@@ -7,7 +7,6 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
-	"fmt"
 	"net"
 	"net/http"
 	"slices"
@@ -31,6 +30,7 @@ import (
 var (
 	ErrNoUsers         = errors.New("no users created")
 	ErrUnauthenticated = errors.New("request not authenticated")
+	errLDAPDisabled    = errors.New("LDAP account is disabled")
 )
 
 func login(ds model.DataStore) func(w http.ResponseWriter, r *http.Request) {
@@ -59,7 +59,7 @@ func doLogin(ds model.DataStore, username string, password string, w http.Respon
 	user, appPassID, appPassName, appPassSecret := tryAppPasswordLogin(r.Context(), ds, username, password)
 	if user == nil {
 		var err error
-		user, err = ValidateLogin(r.Context(), ds.User(), username, password)
+		user, err = ValidateLogin(r.Context(), ds, username, password)
 		if err != nil {
 			_ = rest.RespondWithError(w, http.StatusInternalServerError, "Unknown error authentication user. Please try again")
 			return
@@ -68,6 +68,18 @@ func doLogin(ds model.DataStore, username string, password string, w http.Respon
 			log.Warn(r, "Unsuccessful login", "username", username, "request", r.Header)
 			_ = rest.RespondWithError(w, http.StatusUnauthorized, "Invalid username or password")
 			return
+		}
+	} else {
+		cfg := conf.Server().LDAP
+		if cfg.Host != "" && cfg.DisabledFilter != "" && !ldapAppLoginAllowed(r.Context(), user.UserName) {
+			_ = rest.RespondWithError(w, http.StatusUnauthorized, "Invalid username or password")
+			return
+		}
+		if err := ds.AppPassword().Touch(r.Context(), appPassID); err != nil {
+			log.Warn(r, "Failed to bump app password last_used_at", "id", appPassID, err)
+		}
+		if err := ds.User().UpdateLastLoginAt(r.Context(), user.ID); err != nil {
+			log.Error(r, "Could not update LastLoginAt", "user", user.UserName, err)
 		}
 	}
 
@@ -156,21 +168,26 @@ func tryAppPasswordLogin(ctx context.Context, ds model.DataStore, username, pass
 	}
 	for _, ap := range active {
 		if password == ap.Password {
-			if touchErr := ds.AppPassword().Touch(ctx, ap.ID); touchErr != nil {
-				log.Warn(ctx, "Failed to bump app password last_used_at", "id", ap.ID, "username", username, touchErr)
-			}
-			// LDAP users carry no directory password; mirror the scrub done
-			// in validateLoginLDAP so callers don't see a stale value in
-			// u.Password. The app password plaintext is returned separately
-			// (never stored on the user) for subsonicToken derivation.
 			u.Password = ""
-			if err := ds.User().UpdateLastLoginAt(ctx, u.ID); err != nil {
-				log.Error(ctx, "Could not update LastLoginAt", "user", username, err)
-			}
 			return u, ap.ID, ap.Name, ap.Password
 		}
 	}
 	return nil, "", "", ""
+}
+
+func ldapAppLoginAllowed(ctx context.Context, userName string) bool {
+	l, err := dialLDAP(ctx)
+	if err != nil {
+		log.Warn(ctx, "LDAP app-password login: connection failed", err)
+		return false
+	}
+	defer l.Close()
+
+	active, reason, err := ldapProbe(l)(userName)
+	if !active {
+		log.Warn(ctx, "LDAP app-password login: account check failed", "user", userName, "reason", reason, err)
+	}
+	return active
 }
 
 // MaxLoginBodySize bounds the payload of login-type routes across all APIs.
@@ -217,18 +234,18 @@ func createAdmin(ds model.DataStore) func(w http.ResponseWriter, r *http.Request
 	}
 }
 
-func ValidateLogin(ctx context.Context, userRepo model.UserRepository, userName, password string) (*model.User, error) {
-	// Empty passwords never authenticate. LDAP-backed users have an empty
-	// `password` column (cleared by ClearPassword on every login), so an
-	// empty submitted password would otherwise match the empty stored one
-	// in the local fallback below.
+func ValidateLogin(ctx context.Context, ds model.DataStore, userName, password string) (*model.User, error) {
 	if password == "" {
 		return nil, nil
 	}
-	u, err := validateLoginLDAP(ctx, userRepo, userName, password)
-	if u != nil && err == nil {
-		return u, nil
+	u, err := validateLoginLDAP(ctx, ds, userName, password)
+	if errors.Is(err, errLDAPDisabled) {
+		return nil, nil
 	}
+	if u != nil || err != nil {
+		return u, err
+	}
+	userRepo := ds.User()
 	u, err = userRepo.FindByUsernameWithPassword(ctx, userName)
 	if errors.Is(err, model.ErrNotFound) {
 		return nil, nil
@@ -252,34 +269,24 @@ func ValidateLogin(ctx context.Context, userRepo model.UserRepository, userName,
 	return u, nil
 }
 
-func validateLoginLDAP(ctx context.Context, userRepo model.UserRepository, userName, password string) (*model.User, error) {
-	if conf.Server().LDAP.Host == "" {
+func validateLoginLDAP(ctx context.Context, ds model.DataStore, userName, password string) (*model.User, error) {
+	cfg := conf.Server().LDAP
+	if cfg.Host == "" {
 		return nil, nil
 	}
 
-	bindDN := conf.Server().LDAP.BindDN
-	bindPassword := conf.Server().LDAP.BindPassword
-	mailAttr := conf.Server().LDAP.Mail
-	nameAttr := conf.Server().LDAP.Name
-
-	l, err := ldap.DialURL(conf.Server().LDAP.Host)
+	l, err := dialLDAP(ctx)
 	if err != nil {
-		log.Error("LDAP connection failed", "host", conf.Server().LDAP.Host, err)
+		log.Error(ctx, "LDAP connection failed", err)
 		return nil, nil
 	}
 	defer l.Close()
 
-	// Bind with the read-only service account to search for the user
-	if err := l.Bind(bindDN, bindPassword); err != nil {
-		log.Error("LDAP service-account bind failed", "bindDN", bindDN, err)
-		return nil, nil
-	}
-
 	searchRequest := ldap.NewSearchRequest(
-		conf.Server().LDAP.Base,
+		cfg.Base,
 		ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, 0, 0, false,
-		fmt.Sprintf(conf.Server().LDAP.SearchFilter, ldap.EscapeFilter(userName)),
-		[]string{"dn", nameAttr, mailAttr},
+		presenceFilter(userName),
+		[]string{"dn", cfg.Name, cfg.Mail},
 		nil,
 	)
 	sr, err := l.Search(searchRequest)
@@ -293,6 +300,16 @@ func validateLoginLDAP(ctx context.Context, userRepo model.UserRepository, userN
 	}
 
 	entry := sr.Entries[0]
+
+	disabled, err := ldapUserDisabled(l, userName)
+	if err != nil {
+		log.Warn(ctx, "LDAP disabled-account lookup failed", "user", userName, err)
+		return nil, nil
+	}
+	if disabled {
+		log.Warn(ctx, "LDAP account is disabled", "user", userName)
+		return nil, errLDAPDisabled
+	}
 
 	// Admin-group check (if configured). Run BEFORE the user-bind, while
 	// the connection is still authenticated as the service account —
@@ -317,43 +334,49 @@ func validateLoginLDAP(ctx context.Context, userRepo model.UserRepository, userN
 		return nil, nil
 	}
 
-	// User authenticated. Sync the directory-sourced attributes to the
-	// local DB but DO NOT persist the directory password. LDAP-backed users
-	// authenticate against the directory on every web login; for the
-	// Subsonic API they must use an app password (which is independent and
-	// revocable).
-	u, err := userRepo.FindByUsername(ctx, userName)
-	if errors.Is(err, model.ErrNotFound) {
-		u = &model.User{UserName: userName}
-	} else if err != nil {
-		log.Error("Could not look up LDAP user in DB", "user", userName, err)
-		return nil, nil
-	}
-	u.Name = entry.GetAttributeValue(nameAttr)
-	u.Email = entry.GetAttributeValue(mailAttr)
-	u.AuthType = model.AuthTypeLDAP
-	applyLDAPAdminResult(u, adminCheckResult)
-	if err := userRepo.Put(ctx, u); err != nil {
-		log.Error("Could not save LDAP user", "user", userName, err)
-		return nil, nil
-	}
-	// Clear any password that may have been persisted by a previous version
-	// of this code (or by the user being promoted from local → LDAP). This
-	// is the migration path for existing LDAP users post-upgrade: their
-	// first login here scrubs the old reversibly-encrypted directory
-	// password from the DB.
-	if err := userRepo.ClearPassword(ctx, u.ID); err != nil {
-		log.Error("Could not clear persisted password for LDAP user", "user", userName, err)
-	}
-	// Mirror the DB scrub in memory so callers (notably buildAuthPayload's
-	// subsonicToken hash) don't compute over a stale ciphertext loaded by
-	// FindByUsername above.
-	u.Password = ""
-	if err := userRepo.UpdateLastLoginAt(ctx, u.ID); err != nil {
-		log.Error("Could not update LastLoginAt", "user", userName, err)
-	}
+	return syncLDAPUser(ctx, ds, userName, entry.GetAttributeValue(cfg.Name), entry.GetAttributeValue(cfg.Mail), adminCheckResult)
+}
 
-	return u, nil
+func syncLDAPUser(ctx context.Context, ds model.DataStore, userName, name, email string, adminCheckResult *bool) (*model.User, error) {
+	var user *model.User
+	err := ds.WithTxImmediate(func(tx model.DataStore) error {
+		repo := tx.User()
+		u, err := repo.FindByUsername(ctx, userName)
+		switch {
+		case errors.Is(err, model.ErrNotFound):
+			u = &model.User{UserName: userName}
+			if !adminCheckEnabled() {
+				_, err := repo.FindFirstAdmin(ctx)
+				if err != nil && !errors.Is(err, model.ErrNotFound) {
+					return err
+				}
+				u.IsAdmin = errors.Is(err, model.ErrNotFound)
+			}
+		case err != nil:
+			return err
+		case !u.IsLDAP() || u.Password != "":
+			if err := repo.ClearPassword(ctx, u.ID); err != nil {
+				return err
+			}
+		}
+		u.Name = name
+		u.Email = email
+		u.AuthType = model.AuthTypeLDAP
+		applyLDAPAdminResult(u, adminCheckResult)
+		if err := repo.Put(ctx, u); err != nil {
+			return err
+		}
+		if err := repo.UpdateLastLoginAt(ctx, u.ID); err != nil {
+			return err
+		}
+		user, err = repo.Get(ctx, u.ID)
+		return err
+	}, "ldapLogin")
+	if err != nil {
+		log.Error(ctx, "Could not sync LDAP user", "user", userName, err)
+		return nil, err
+	}
+	return user, nil
 }
 
 func JWTVerifier(next http.Handler) http.Handler {

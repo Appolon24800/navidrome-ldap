@@ -461,14 +461,14 @@ var _ = Describe("Auth", func() {
 
 		It("validateLoginLDAP returns nil if Host is not configured", func() {
 			conf.Update(func(c *conf.Options) { c.LDAP.Host = "" })
-			u, err := validateLoginLDAP(ctx, ds.User(), "user", "pass")
+			u, err := validateLoginLDAP(ctx, ds, "user", "pass")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(u).To(BeNil())
 		})
 
 		It("validateLoginLDAP returns nil if connection fails", func() {
 			conf.Update(func(c *conf.Options) { c.LDAP.Host = "ldap://invalid-host:389" })
-			u, err := validateLoginLDAP(ctx, ds.User(), "user", "pass")
+			u, err := validateLoginLDAP(ctx, ds, "user", "pass")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(u).To(BeNil())
 		})
@@ -478,7 +478,7 @@ var _ = Describe("Auth", func() {
 			userRepo := ds.User()
 			_ = userRepo.Put(ctx, &model.User{ID: "1", UserName: "user", NewPassword: "password", Name: "User"})
 
-			u, err := ValidateLogin(ctx, userRepo, "user", "password")
+			u, err := ValidateLogin(ctx, ds, "user", "password")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(u).ToNot(BeNil())
 			Expect(u.UserName).To(Equal("user"))
@@ -489,24 +489,58 @@ var _ = Describe("Auth", func() {
 			userRepo := ds.User()
 			_ = userRepo.Put(ctx, &model.User{ID: "1", UserName: "user", NewPassword: "password", Name: "User"})
 
-			u, err := ValidateLogin(ctx, userRepo, "user", "password")
+			u, err := ValidateLogin(ctx, ds, "user", "password")
 			Expect(err).NotTo(HaveOccurred())
 			Expect(u).ToNot(BeNil())
 			Expect(u.UserName).To(Equal("user"))
 		})
 
-		// Defense-in-depth against the empty-password authentication bypass.
-		// LDAP users have an empty `password` column (cleared by
-		// ClearPassword on every login), so without these guards the local
-		// fallback could accept an empty supplied password as a match
-		// against the empty stored value during any LDAP outage.
+		It("makes the first new LDAP user an admin when no admin policy or admin exists", func() {
+			conf.Update(func(c *conf.Options) {
+				c.LDAP.AdminGroup = ""
+				c.LDAP.AdminFilter = ""
+			})
+			Expect(ds.User().Put(ctx, &model.User{UserName: "local"})).To(Succeed())
+
+			first, err := syncLDAPUser(ctx, ds, "alice", "Alice", "", nil)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(first.IsAdmin).To(BeTrue())
+
+			second, err := syncLDAPUser(ctx, ds, "bob", "Bob", "", nil)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(second.IsAdmin).To(BeFalse())
+		})
+
+		It("does not grant admin to the first LDAP user when an LDAP admin policy is configured", func() {
+			conf.Update(func(c *conf.Options) { c.LDAP.AdminFilter = "(uid=%s)" })
+			user, err := syncLDAPUser(ctx, ds, "alice", "Alice", "", new(false))
+			Expect(err).NotTo(HaveOccurred())
+			Expect(user.IsAdmin).To(BeFalse())
+		})
+
+		It("revokes old sessions when converting a local user and keeps new LDAP sessions valid", func() {
+			local := &model.User{UserName: "alice", NewPassword: "old-password"}
+			Expect(ds.User().Put(ctx, local)).To(Succeed())
+			before, err := ds.User().Get(ctx, local.ID)
+			Expect(err).NotTo(HaveOccurred())
+
+			converted, err := syncLDAPUser(ctx, ds, local.UserName, "Alice", "", nil)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(converted.Password).To(BeEmpty())
+			Expect(converted.TokenEpoch).To(Equal(before.TokenEpoch + 1))
+
+			relogin, err := syncLDAPUser(ctx, ds, local.UserName, "Alice", "", nil)
+			Expect(err).NotTo(HaveOccurred())
+			Expect(relogin.TokenEpoch).To(Equal(converted.TokenEpoch))
+		})
+
 		Context("empty-password floor", func() {
 			It("rejects an empty password outright", func() {
 				conf.Update(func(c *conf.Options) { c.LDAP.Host = "" })
 				userRepo := ds.User()
 				_ = userRepo.Put(ctx, &model.User{ID: "1", UserName: "user", NewPassword: "password", Name: "User"})
 
-				u, err := ValidateLogin(ctx, userRepo, "user", "")
+				u, err := ValidateLogin(ctx, ds, "user", "")
 				Expect(err).NotTo(HaveOccurred())
 				Expect(u).To(BeNil())
 			})
@@ -522,11 +556,11 @@ var _ = Describe("Auth", func() {
 				})
 				_ = userRepo.ClearPassword(ctx, "ldap-1")
 
-				u, err := ValidateLogin(ctx, userRepo, "ldapper", "")
+				u, err := ValidateLogin(ctx, ds, "ldapper", "")
 				Expect(err).NotTo(HaveOccurred())
 				Expect(u).To(BeNil())
 
-				u, err = ValidateLogin(ctx, userRepo, "ldapper", "any-non-empty-password")
+				u, err = ValidateLogin(ctx, ds, "ldapper", "any-non-empty-password")
 				Expect(err).NotTo(HaveOccurred())
 				Expect(u).To(BeNil())
 			})
@@ -541,7 +575,7 @@ var _ = Describe("Auth", func() {
 				})
 				_ = userRepo.ClearPassword(ctx, "stale-1")
 
-				u, err := ValidateLogin(ctx, userRepo, "staleuser", "anything")
+				u, err := ValidateLogin(ctx, ds, "staleuser", "anything")
 				Expect(err).NotTo(HaveOccurred())
 				Expect(u).To(BeNil())
 			})

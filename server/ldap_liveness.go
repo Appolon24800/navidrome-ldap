@@ -2,7 +2,7 @@ package server
 
 import (
 	"context"
-	"fmt"
+	"strings"
 
 	"github.com/Masterminds/squirrel"
 	"github.com/go-ldap/ldap"
@@ -58,17 +58,12 @@ func LDAPLivenessCheck(ctx context.Context, ds model.DataStore) {
 		return
 	}
 
-	l, err := ldap.DialURL(conf.Server().LDAP.Host)
+	l, err := dialLDAP(ctx)
 	if err != nil {
-		log.Warn(ctx, "LDAP liveness: dial failed; skipping run", "host", conf.Server().LDAP.Host, err)
+		log.Warn(ctx, "LDAP liveness: connection failed; skipping run", err)
 		return
 	}
 	defer l.Close()
-
-	if err := l.Bind(conf.Server().LDAP.BindDN, conf.Server().LDAP.BindPassword); err != nil {
-		log.Warn(ctx, "LDAP liveness: service-account bind failed; skipping run", "bindDN", conf.Server().LDAP.BindDN, err)
-		return
-	}
 
 	var adminProbe adminProbeFn
 	if adminCheckEnabled() {
@@ -86,18 +81,14 @@ func LDAPLivenessCheck(ctx context.Context, ds model.DataStore) {
 // change. A transient adminProbe error preserves the existing IsAdmin
 // rather than demoting.
 func runLDAPLivenessCheck(ctx context.Context, ds model.DataStore, probe livenessProbe, adminProbe adminProbeFn, users model.Users) {
-	if len(users) == 0 {
-		return
+	type result struct {
+		user   model.User
+		active bool
+		reason string
 	}
-
-	appRepo := ds.AppPassword()
-	checked := 0
-	revoked := 0
-	adminChanged := 0
+	var results []result
+	found := false
 	for _, u := range users {
-		// Defense-in-depth: the SQL filter at the call site should have
-		// done this, but never revoke a local user's app passwords just
-		// because a future caller forgot to scope the query.
 		if !u.IsLDAP() {
 			continue
 		}
@@ -106,21 +97,40 @@ func runLDAPLivenessCheck(ctx context.Context, ds model.DataStore, probe livenes
 			log.Warn(ctx, "LDAP liveness: probe failed; skipping user", "user", u.UserName, err)
 			continue
 		}
-		checked++
+		results = append(results, result{u, active, reason})
+		found = found || active || reason == "disabled"
+	}
+	// With no confirmed directory entry, a bad base or filter looks like mass offboarding.
+	if !found && len(results) > 0 {
+		log.Warn(ctx, "LDAP liveness: no LDAP user found in directory; skipping revocation and admin updates")
+		return
+	}
 
-		if !active {
-			n, revokeErr := appRepo.RevokeAllForUser(ctx, u.ID)
+	revoked := 0
+	adminChanged := 0
+	for _, result := range results {
+		u := result.user
+		if !result.active {
+			var count int64
+			revokeErr := ds.WithTx(func(tx model.DataStore) error {
+				var err error
+				count, err = tx.AppPassword().RevokeAllForUser(ctx, u.ID)
+				if err != nil {
+					return err
+				}
+				return tx.User().ClearPassword(ctx, u.ID)
+			}, "ldapRevocation")
 			if revokeErr != nil {
 				log.Error(ctx, "LDAP liveness: failed to revoke app passwords", "user", u.UserName, revokeErr)
 			} else {
 				revoked++
-				if n > 0 {
+				if count > 0 {
 					// Only log the "revoked" line when there was actually
 					// something to revoke. Otherwise an offboarding wave on
 					// a directory with few app-password users floods INFO
 					// with "appPasswords=0" lines on every tick.
 					log.Info(ctx, "LDAP liveness: revoked app passwords for user no longer authorized",
-						"user", u.UserName, "reason", reason, "appPasswords", n)
+						"user", u.UserName, "reason", result.reason, "appPasswords", count)
 				}
 			}
 		}
@@ -146,7 +156,7 @@ func runLDAPLivenessCheck(ctx context.Context, ds model.DataStore, probe livenes
 		}
 	}
 	log.Debug(ctx, "LDAP liveness: run complete",
-		"users", len(users), "checked", checked, "revoked", revoked, "adminChanged", adminChanged)
+		"users", len(users), "checked", len(results), "revoked", revoked, "adminChanged", adminChanged)
 }
 
 // presenceFilter builds the "does this user exist?" LDAP filter by
@@ -155,7 +165,7 @@ func runLDAPLivenessCheck(ctx context.Context, ds model.DataStore, probe livenes
 // ldap.EscapeFilter to neutralize filter metacharacters before
 // substitution.
 func presenceFilter(userName string) string {
-	return fmt.Sprintf(conf.Server().LDAP.SearchFilter, ldap.EscapeFilter(userName))
+	return strings.ReplaceAll(conf.Server().LDAP.SearchFilter, "%s", ldap.EscapeFilter(userName))
 }
 
 // disabledFilter builds the "is this user disabled?" LDAP filter by
@@ -169,6 +179,18 @@ func disabledFilter(userName string) string {
 		return ""
 	}
 	return "(&" + presenceFilter(userName) + df + ")"
+}
+
+func ldapUserDisabled(l *ldap.Conn, userName string) (bool, error) {
+	filter := disabledFilter(userName)
+	if filter == "" {
+		return false, nil
+	}
+	sr, err := l.Search(ldap.NewSearchRequest(
+		conf.Server().LDAP.Base, ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, 0, 0, false,
+		filter, []string{"dn"}, nil,
+	))
+	return err == nil && len(sr.Entries) > 0, err
 }
 
 // ldapProbe builds a livenessProbe that consults the given LDAP
@@ -191,18 +213,12 @@ func ldapProbe(l *ldap.Conn) livenessProbe {
 			return false, "missing", nil
 		}
 
-		// User exists. If DisabledFilter is set, check whether they match it.
-		// Don't penalize the user for a transient search error here:
-		// assume active and reconcile on the next tick rather than
-		// revoking based on a flaky directory response.
-		if df := disabledFilter(userName); df != "" {
-			sr2, searchErr := l.Search(ldap.NewSearchRequest(
-				base, ldap.ScopeWholeSubtree, ldap.NeverDerefAliases, 0, 0, false,
-				df, []string{"dn"}, nil,
-			))
-			if searchErr == nil && len(sr2.Entries) > 0 {
-				return false, "disabled", nil
-			}
+		disabled, err := ldapUserDisabled(l, userName)
+		if err != nil {
+			return false, "", err
+		}
+		if disabled {
+			return false, "disabled", nil
 		}
 
 		return true, "", nil

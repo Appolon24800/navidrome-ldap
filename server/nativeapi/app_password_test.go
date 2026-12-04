@@ -56,6 +56,7 @@ var _ = Describe("App Password API", func() {
 			router.ServeHTTP(w, req)
 
 			Expect(w.Code).To(Equal(http.StatusCreated))
+			Expect(w.Header().Get("Cache-Control")).To(Equal("no-store"))
 			var resp map[string]any
 			Expect(json.Unmarshal(w.Body.Bytes(), &resp)).To(Succeed())
 			Expect(resp["id"]).ToNot(BeEmpty())
