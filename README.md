@@ -92,7 +92,7 @@ Navidrome matches exact release and track IDs, and fills credits on tracks with 
 
 Navidrome supports LDAP authentication, allowing you to integrate with your existing directory services. When a user logs in via LDAP, their account is automatically created in Navidrome if it doesn't exist and is marked as LDAP-backed (`auth_type='ldap'`).
 
-LDAP-backed users do **not** have their directory password persisted in Navidrome's database. The web UI authenticates each login against the directory; for Subsonic-API clients (Tempus, Feishin, etc.) the user must generate one or more **app passwords** from the user-edit page and paste those into their client. App passwords are per-device, revocable, and independent of the directory password — so you can revoke a stolen client without rotating your LDAP password, and rotating your LDAP password doesn't break working clients.
+LDAP-backed users do **not** have their directory password persisted in Navidrome's database. The web UI authenticates each login against the directory; for Subsonic-API clients (Tempus, Feishin, etc.) the user must generate one or more **app passwords** from the Security page and paste those into their client. App passwords are per-device, revocable, and independent of the directory password: you can revoke a stolen client without rotating your LDAP password, and rotating your LDAP password doesn't break working clients.
 
 ### Upgrading from earlier versions
 
@@ -100,7 +100,7 @@ If you ran an earlier version of `navidrome-ldap` that persisted the directory p
 
 - On their next **web login** post-upgrade, each LDAP user is migrated automatically: `auth_type` is set to `ldap` and any persisted password is cleared.
 - Until that first login, existing Subsonic clients continue to authenticate with the persisted password (as before).
-- After migration, Subsonic clients must use an app password. Each user can generate one from their user-edit page (Settings → App Passwords).
+- After migration, Subsonic clients must use an app password. Each user can generate one from the Security page.
 - The migration is one-way per user. Operators who want to flush all persisted passwords up front can have each user log in once, or run a database command to mark all users as LDAP and clear passwords manually.
 
 ### Liveness check
@@ -125,9 +125,9 @@ When `ND_LDAP_ADMINGROUP` (or the more flexible `ND_LDAP_ADMINFILTER`) is set, N
 
 ### Docker Container
 
-To use LDAP features, you must use [the fork's Docker image](https://github.com/joestump/navidrome-ldap/pkgs/container/navidrome-ldap):
+To use LDAP features, you must use [the fork's Docker image](https://github.com/Appolon24800/navidrome-ldap/pkgs/container/navidrome-ldap):
 
-`ghcr.io/joestump/navidrome-ldap:develop`
+`ghcr.io/appolon24800/navidrome-ldap:latest`
 
 ### Configuration
 
@@ -136,6 +136,9 @@ You can configure LDAP using the following environment variables:
 | Variable | Description | Example |
 |----------|-------------|---------|
 | `ND_LDAP_HOST` | The LDAP server URL | `ldap://localhost:389` |
+| `ND_LDAP_STARTTLS` | Upgrade an `ldap://` connection with StartTLS. Rejected with `ldaps://`. | `true` |
+| `ND_LDAP_CAFILE` | Optional PEM file with the CA that signed the directory certificate | `/etc/ssl/ldap-ca.pem` |
+| `ND_LDAP_TIMEOUT` | Connection and request timeout | `5s` |
 | `ND_LDAP_BINDDN` | The DN used to bind for searching users | `cn=admin,dc=example,dc=org` |
 | `ND_LDAP_BINDPASSWORD` | The password for the Bind DN | `admin_password` |
 | `ND_LDAP_BASE` | The base DN for user search | `ou=users,dc=example,dc=org` |
@@ -166,6 +169,12 @@ ND_OIDC_CLIENTID=your-pocketid-client-id
 # Set ND_OIDC_CLIENTSECRET through your deployment's secret/environment editor.
 ND_OIDC_REDIRECTURL=https://music.example.com/auth/oidc/callback
 ND_OIDC_MAXSESSIONDURATION=12h
+# Optional access and role policy:
+# ND_OIDC_GROUPSCLAIM=groups
+# ND_OIDC_ALLOWEDGROUPS=music-users
+# ND_OIDC_ALLOWEDDOMAINS=example.com
+# ND_OIDC_ADMINGROUPS=navidrome-admins
+# ND_OIDC_AUTOCREATEUSERS=true
 ```
 
 In PocketID, create a confidential OIDC client, enable PKCE, and register the
@@ -179,12 +188,16 @@ example, `https://home.appolon.dev/navidrome` uses the callback
 `https://home.appolon.dev/navidrome/auth/oidc/callback`.
 
 Navidrome requests `openid profile email` and reads PocketID's `preferred_username`
-claim. On first sign-in it matches an existing Navidrome username case-insensitively,
-preserving that account's playlists, permissions, admin role and existing credentials.
+claim. `ND_OIDC_ALLOWEDGROUPS` and `ND_OIDC_ALLOWEDDOMAINS` restrict who may sign in;
+domain checks require a verified email. `ND_OIDC_ADMINGROUPS` promotes members of
+those groups to admin on each login. Set `ND_OIDC_AUTOCREATEUSERS=false` to refuse
+unknown usernames instead of creating an account. On first sign-in it matches an
+existing Navidrome username case-insensitively, preserving that account's playlists,
+permissions, admin role and existing credentials.
 Treat PocketID as the authority for these usernames and control who may use the client
 in PocketID. New users receive their PocketID name/email and Navidrome's normal default
-library access. They are regular users; provider groups or role claims do not grant
-Navidrome admin privileges automatically.
+library access. They are regular users unless their groups match
+`ND_OIDC_ADMINGROUPS`.
 
 After this automatic match or creation, Navidrome remembers the issuer and subject
 internally. Later PocketID username changes keep using the same account, and another

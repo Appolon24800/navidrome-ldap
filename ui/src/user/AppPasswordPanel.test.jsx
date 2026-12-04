@@ -256,6 +256,39 @@ describe('<AppPasswordPanel />', () => {
     })
   })
 
+  it('requires confirmation before revoking all app passwords', async () => {
+    httpClient
+      .mockResolvedValueOnce({
+        json: [
+          {
+            id: 'ap1',
+            name: 'iPhone',
+            createdAt: '2026-04-27T00:00:00Z',
+            lastUsedAt: null,
+            revokedAt: null,
+          },
+        ],
+      })
+      .mockResolvedValueOnce({ json: { revoked: 1 } })
+      .mockResolvedValueOnce({ json: [] })
+
+    render(<AppPasswordPanel userId="user-1" />)
+    await waitFor(() => expect(screen.getByText('iPhone')).toBeInTheDocument())
+
+    fireEvent.click(
+      screen.getByTestId('btn-resources.user.actions.revokeAllAppPasswords'),
+    )
+    expect(httpClient).toHaveBeenCalledTimes(1) // still only the initial load
+
+    fireEvent.click(screen.getByTestId('btn-ra.action.confirm'))
+
+    await waitFor(() => {
+      expect(httpClient).toHaveBeenCalledWith('/api/user/user-1/app-password', {
+        method: 'DELETE',
+      })
+    })
+  })
+
   it('does not revoke when the confirmation dialog is cancelled', async () => {
     httpClient.mockResolvedValueOnce({
       json: [

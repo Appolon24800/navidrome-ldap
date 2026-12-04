@@ -30,11 +30,10 @@ userPassword: builderpw
 
 dn: uid=carol,ou=people,dc=example,dc=org
 objectClass: inetOrgPerson
-cn: Carol Disabled
-sn: Disabled
+cn: Carol Liveness
+sn: Liveness
 uid: carol
 mail: carol@example.org
-description: disabled
 userPassword: carolpw
 
 dn: cn=navidrome-admins,ou=groups,dc=example,dc=org

@@ -199,12 +199,17 @@ check("OIDC routes are not mounted when OIDC is disabled", status == 404, f"HTTP
 print("\n== LDAP liveness sweep and admin recompute (@every 20s) ==")
 status, _, raw = login(LDAP_PORT, "carol", "carolpw")
 carol = json.loads(raw) if status == 200 else {}
-check("an entry matching DisabledFilter can log in until the next sweep", status == 200, f"HTTP {status}")
+check("carol can log in before being disabled", status == 200, f"HTTP {status}")
 carol_id = carol.get("id", "")
 secrets = {}
 for name, user_id in (("alice", alice_id), ("bob", bob_id), ("carol", carol_id)):
     _, secrets[name], _ = create_app_password(LDAP_PORT, root_token, user_id, f"Liveness {name}")
 check("three app passwords created for the sweep", all(secrets.values()), str({k: bool(v) for k, v in secrets.items()}))
+
+code, out = ldap_modify("dn: uid=carol,ou=people,dc=example,dc=org\nchangetype: modify\nadd: description\ndescription: disabled\n")
+check("carol is disabled in the directory", code == 0, out)
+status, _, _ = login(LDAP_PORT, "carol", "carolpw")
+check("a disabled directory account cannot log in", status == 401, f"HTTP {status}")
 
 code, out = ldap_delete("uid=bob,ou=people,dc=example,dc=org")
 check("bob is removed from the directory", code == 0, out)

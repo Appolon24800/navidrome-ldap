@@ -40,6 +40,11 @@ const useStyles = makeStyles((theme) => ({
     gap: theme.spacing(1),
     marginBottom: theme.spacing(1),
   },
+  headerActions: {
+    display: 'flex',
+    flexWrap: 'wrap',
+    gap: theme.spacing(1),
+  },
   empty: {
     color: theme.palette.text.secondary,
     fontStyle: 'italic',
@@ -88,6 +93,8 @@ export const AppPasswordPanel = ({ userId }) => {
   const [generated, setGenerated] = useState(null)
   const [revokeTarget, setRevokeTarget] = useState(null)
   const [revoking, setRevoking] = useState(false)
+  const [revokeAllOpen, setRevokeAllOpen] = useState(false)
+  const [revokingAll, setRevokingAll] = useState(false)
 
   const reload = useCallback(async () => {
     if (!userId) return
@@ -152,6 +159,25 @@ export const AppPasswordPanel = ({ userId }) => {
     }
   }
 
+  const handleRevokeAllConfirmed = async () => {
+    setRevokingAll(true)
+    try {
+      await httpClient(`${REST_URL}/user/${userId}/app-password`, {
+        method: 'DELETE',
+      })
+      notify('resources.user.notifications.appPasswordAllRevoked', 'info')
+      setRevokeAllOpen(false)
+      await reload()
+    } catch (e) {
+      notify(
+        'resources.user.notifications.appPasswordRevokeAllError',
+        'warning',
+      )
+    } finally {
+      setRevokingAll(false)
+    }
+  }
+
   const handleCopy = (value) => {
     if (navigator?.clipboard?.writeText) {
       navigator.clipboard.writeText(value)
@@ -167,6 +193,7 @@ export const AppPasswordPanel = ({ userId }) => {
   }
 
   const formatDate = (d) => (d ? new Date(d).toLocaleString() : '—')
+  const hasActive = items.some((row) => !row.revokedAt)
 
   return (
     <Paper className={classes.root} elevation={0} variant="outlined">
@@ -174,13 +201,24 @@ export const AppPasswordPanel = ({ userId }) => {
         <Typography variant="h6">
           {translate('resources.user.fields.appPasswords')}
         </Typography>
-        <Button
-          variant="contained"
-          color="primary"
-          onClick={() => setCreateOpen(true)}
-        >
-          {translate('resources.user.actions.generateAppPassword')}
-        </Button>
+        <Box className={classes.headerActions}>
+          {hasActive && (
+            <Button
+              variant="outlined"
+              color="secondary"
+              onClick={() => setRevokeAllOpen(true)}
+            >
+              {translate('resources.user.actions.revokeAllAppPasswords')}
+            </Button>
+          )}
+          <Button
+            variant="contained"
+            color="primary"
+            onClick={() => setCreateOpen(true)}
+          >
+            {translate('resources.user.actions.generateAppPassword')}
+          </Button>
+        </Box>
       </Box>
 
       {!loading && items.length === 0 && (
@@ -338,6 +376,37 @@ export const AppPasswordPanel = ({ userId }) => {
             disabled={revoking}
           >
             {translate('resources.user.actions.revokeAppPassword')}
+          </Button>
+        </DialogActions>
+      </Dialog>
+
+      <Dialog
+        open={revokeAllOpen}
+        onClose={() => !revokingAll && setRevokeAllOpen(false)}
+      >
+        <DialogTitle>
+          {translate('resources.user.message.appPasswordConfirmRevokeAllTitle')}
+        </DialogTitle>
+        <DialogContent>
+          <DialogContentText>
+            {translate(
+              'resources.user.message.appPasswordConfirmRevokeAllBody',
+            )}
+          </DialogContentText>
+        </DialogContent>
+        <DialogActions>
+          <Button
+            onClick={() => setRevokeAllOpen(false)}
+            disabled={revokingAll}
+          >
+            {translate('ra.action.cancel')}
+          </Button>
+          <Button
+            onClick={handleRevokeAllConfirmed}
+            color="secondary"
+            disabled={revokingAll}
+          >
+            {translate('ra.action.confirm')}
           </Button>
         </DialogActions>
       </Dialog>
