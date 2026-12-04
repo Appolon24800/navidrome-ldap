@@ -2,13 +2,18 @@ package conf
 
 import (
 	"errors"
+	"net/url"
 	"strings"
+	"time"
 
 	"github.com/spf13/viper"
 )
 
 type ldapOptions struct {
 	Host         string
+	StartTLS     bool
+	CAFile       string
+	Timeout      time.Duration
 	BindDN       string
 	BindPassword string
 	Base         string
@@ -47,6 +52,9 @@ type ldapOptions struct {
 }
 
 func (s *Options) validateLDAPLivenessSchedule() error {
+	if err := s.LDAP.validateConnection(); err != nil {
+		return err
+	}
 	if s.LDAP.LivenessSchedule == "0" || s.LDAP.LivenessSchedule == "" {
 		s.LDAP.LivenessSchedule = ""
 		return nil
@@ -56,12 +64,25 @@ func (s *Options) validateLDAPLivenessSchedule() error {
 	return err
 }
 
-// validateLDAPAdminFilter refuses to start when LDAP.AdminFilter is
-// configured but missing the `%s` placeholder. Without it, fmt.Sprintf
-// silently produces a malformed filter (e.g.
-// `(memberOf=cn=admins,...)%!(EXTRA string=alice)`) which only surfaces
-// at runtime as repeated "LDAP admin lookup failed" warnings — the kind
-// of silent breakage that's better caught at startup.
+func (l ldapOptions) validateConnection() error {
+	if l.Host != "" {
+		host, err := url.Parse(l.Host)
+		if err != nil || host.Hostname() == "" || (host.Scheme != "ldap" && host.Scheme != "ldaps") {
+			return errors.New("ND_LDAP_HOST must be an ldap:// or ldaps:// URL with a hostname")
+		}
+		if l.StartTLS && host.Scheme == "ldaps" {
+			return errors.New("ND_LDAP_STARTTLS requires an ldap:// URL")
+		}
+		if l.Timeout <= 0 {
+			return errors.New("ND_LDAP_TIMEOUT must be positive")
+		}
+	}
+	if !strings.Contains(l.SearchFilter, "%s") {
+		return errors.New("ND_LDAP_SEARCHFILTER must contain %s placeholder for the username")
+	}
+	return nil
+}
+
 func (s *Options) validateLDAPAdminFilter() error {
 	if af := s.LDAP.AdminFilter; af != "" && !strings.Contains(af, "%s") {
 		return errors.New("ND_LDAP_ADMINFILTER must contain %s placeholder for the username")
@@ -74,6 +95,9 @@ func (s *Options) validateLDAPAdminFilter() error {
 // edits to configuration.go merge without conflicts.
 func ldapDefaults() {
 	viper.SetDefault("ldap.host", "")
+	viper.SetDefault("ldap.starttls", false)
+	viper.SetDefault("ldap.cafile", "")
+	viper.SetDefault("ldap.timeout", 5*time.Second)
 	viper.SetDefault("ldap.binddn", "")
 	viper.SetDefault("ldap.bindpassword", "")
 	viper.SetDefault("ldap.base", "")

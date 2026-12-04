@@ -231,11 +231,11 @@ func (r *userRepository) UpdateLastLoginAt(ctx context.Context, id string) error
 	return err
 }
 
-// ClearPassword removes any persisted password from the user record. Called
-// when an LDAP-backed user is being created or promoted: their directory
-// password must not survive in the DB.
+// ClearPassword invalidates sessions in the same update as the password reset.
 func (r *userRepository) ClearPassword(ctx context.Context, id string) error {
-	upd := Update(r.tableName).Where(Eq{"id": id}).Set("password", "")
+	upd := Update(r.tableName).Where(Eq{"id": id}).
+		Set("password", "").
+		Set("token_epoch", Expr("token_epoch + 1"))
 	_, err := r.executeSQL(ctx, upd)
 	return err
 }

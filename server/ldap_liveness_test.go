@@ -96,9 +96,29 @@ var _ = Describe("LDAP liveness check", func() {
 	})
 
 	Context("runLDAPLivenessCheck core loop", func() {
+		It("leaves credentials and admin flags intact when all LDAP users are missing", func() {
+			seedLDAPUser("u1", "alice")
+			seedLDAPUser("u2", "bob")
+			before, err := users.Get(ctx, "u1")
+			Expect(err).NotTo(HaveOccurred())
+
+			missing := func(string) (bool, string, error) { return false, "missing", nil }
+			adminProbe := func(string) (bool, error) { return true, nil }
+			runLDAPLivenessCheck(ctx, ds, missing, adminProbe, loadLDAPUsers())
+
+			Expect(activeCount("u1")).To(Equal(1))
+			Expect(activeCount("u2")).To(Equal(1))
+			after, err := users.Get(ctx, "u1")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(after.IsAdmin).To(BeFalse())
+			Expect(after.TokenEpoch).To(Equal(before.TokenEpoch))
+		})
+
 		It("revokes app passwords for users the directory reports missing", func() {
 			seedLDAPUser("u-missing", "ghost")
 			seedLDAPUser("u-active", "alive")
+			before, err := users.Get(ctx, "u-missing")
+			Expect(err).NotTo(HaveOccurred())
 
 			probe := func(name string) (bool, string, error) {
 				if name == "ghost" {
@@ -110,6 +130,9 @@ var _ = Describe("LDAP liveness check", func() {
 
 			Expect(activeCount("u-missing")).To(Equal(0))
 			Expect(activeCount("u-active")).To(Equal(1))
+			after, err := users.Get(ctx, "u-missing")
+			Expect(err).NotTo(HaveOccurred())
+			Expect(after.TokenEpoch).To(Equal(before.TokenEpoch + 1))
 		})
 
 		It("revokes app passwords for users matched by DisabledFilter", func() {
@@ -187,7 +210,7 @@ var _ = Describe("LDAP liveness check", func() {
 			DeferCleanup(func() { log.SetLevel(prevLevel) })
 
 			probe := func(name string) (bool, string, error) {
-				return false, "missing", nil
+				return false, "disabled", nil
 			}
 
 			runLDAPLivenessCheck(ctx, ds, probe, nil, loadLDAPUsers())
@@ -214,7 +237,7 @@ var _ = Describe("LDAP liveness check", func() {
 			DeferCleanup(func() { log.SetLevel(prevLevel) })
 
 			probe := func(name string) (bool, string, error) {
-				return false, "missing", nil
+				return false, "disabled", nil
 			}
 
 			runLDAPLivenessCheck(ctx, ds, probe, nil, loadLDAPUsers())
@@ -292,7 +315,13 @@ var _ = Describe("LDAP liveness check", func() {
 			Expect(appPwds.Put(ctx, &model.AppPassword{
 				UserID: "u-gone-admin", Name: "iPad", NewPassword: "p",
 			})).To(Succeed())
-			missing := func(name string) (bool, string, error) { return false, "missing", nil }
+			seedLDAPUser("u-active", "alive")
+			missing := func(name string) (bool, string, error) {
+				if name == "gone" {
+					return false, "missing", nil
+				}
+				return true, "", nil
+			}
 			adminProbe := func(name string) (bool, error) { return false, nil }
 
 			runLDAPLivenessCheck(ctx, ds, missing, adminProbe, loadLDAPUsers())

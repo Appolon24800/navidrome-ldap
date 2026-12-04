@@ -1,7 +1,7 @@
 package server
 
 import (
-	"fmt"
+	"strings"
 
 	"github.com/go-ldap/ldap"
 	"github.com/navidrome/navidrome/conf"
@@ -24,11 +24,10 @@ func adminCheckEnabled() bool {
 func buildAdminFilter(userName string) string {
 	escaped := ldap.EscapeFilter(userName)
 	if g := conf.Server().LDAP.AdminGroup; g != "" {
-		userFilter := fmt.Sprintf(conf.Server().LDAP.SearchFilter, escaped)
-		return "(&(memberOf=" + ldap.EscapeFilter(g) + ")" + userFilter + ")"
+		return "(&(memberOf=" + ldap.EscapeFilter(g) + ")" + presenceFilter(userName) + ")"
 	}
 	if af := conf.Server().LDAP.AdminFilter; af != "" {
-		return fmt.Sprintf(af, escaped)
+		return strings.ReplaceAll(af, "%s", escaped)
 	}
 	return ""
 }
