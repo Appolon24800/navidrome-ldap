@@ -150,10 +150,12 @@ func (r *appPasswordRepository) Touch(ctx context.Context, idVal string) error {
 	// under a TOCTOU race (a request mid-auth completing after another
 	// request revokes the same app password). Misleading audit data
 	// otherwise.
+	now := time.Now().UTC()
 	upd := Update(r.tableName).
 		Where(Eq{"id": idVal}).
 		Where(Eq{"revoked_at": nil}).
-		Set("last_used_at", time.Now())
+		Where(Or{Eq{"last_used_at": nil}, Expr("julianday(last_used_at) <= julianday(?)", now.Add(-5*time.Minute))}).
+		Set("last_used_at", now)
 	_, err := r.executeSQL(ctx, upd)
 	return err
 }

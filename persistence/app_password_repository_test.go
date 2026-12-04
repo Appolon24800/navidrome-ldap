@@ -2,6 +2,7 @@ package persistence
 
 import (
 	"context"
+	"time"
 
 	"github.com/navidrome/navidrome/log"
 	"github.com/navidrome/navidrome/model"
@@ -162,6 +163,24 @@ var _ = Describe("AppPasswordRepository", func() {
 	})
 
 	Describe("Touch", func() {
+		DescribeTable("updates last_used_at at most once in five minutes",
+			func(age time.Duration, wantUpdate bool) {
+				lastUsed := time.Now().In(time.FixedZone("legacy local time", -8*60*60)).Add(-age)
+				ap := &model.AppPassword{
+					UserID: owner.ID, Name: "touchable", NewPassword: "x", LastUsedAt: &lastUsed,
+				}
+				Expect(repo.Put(ctx, ap)).To(Succeed())
+				Expect(repo.Touch(ctx, ap.ID)).To(Succeed())
+
+				after, err := repo.Get(ctx, ap.ID)
+				Expect(err).NotTo(HaveOccurred())
+				Expect(after.LastUsedAt).NotTo(BeNil())
+				Expect(after.LastUsedAt.After(lastUsed)).To(Equal(wantUpdate))
+			},
+			Entry("within the interval", 4*time.Minute, false),
+			Entry("after the interval", 6*time.Minute, true),
+		)
+
 		It("bumps last_used_at", func() {
 			ap := &model.AppPassword{UserID: owner.ID, Name: "touchable", NewPassword: "x"}
 			Expect(repo.Put(ctx, ap)).To(Succeed())
