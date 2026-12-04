@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"net"
 	"net/url"
+	"regexp"
 	"strings"
 	"time"
 
@@ -20,7 +21,14 @@ type oidcOptions struct {
 	ClientSecret       string
 	RedirectURL        string
 	MaxSessionDuration time.Duration
+	GroupsClaim        string
+	AdminGroups        []string
+	AllowedGroups      []string
+	AllowedDomains     []string
+	AutoCreateUsers    bool
 }
+
+var oidcDomainLabel = regexp.MustCompile(`^[a-zA-Z0-9](?:[a-zA-Z0-9-]{0,61}[a-zA-Z0-9])?$`)
 
 // validateOIDC only accepts administrator-configured URLs, and HTTPS unless the host is loopback.
 func (s *Options) validateOIDC() error {
@@ -54,6 +62,30 @@ func (s *Options) validateOIDC() error {
 	if o.MaxSessionDuration <= 0 {
 		return errors.New("OIDC.MaxSessionDuration must be positive")
 	}
+	if strings.TrimSpace(o.GroupsClaim) == "" || strings.TrimSpace(o.GroupsClaim) != o.GroupsClaim {
+		return errors.New("OIDC.GroupsClaim must be a non-empty claim name without surrounding whitespace")
+	}
+	for _, list := range []struct {
+		name   string
+		groups []string
+	}{{"AdminGroups", o.AdminGroups}, {"AllowedGroups", o.AllowedGroups}} {
+		for _, group := range list.groups {
+			if strings.TrimSpace(group) == "" {
+				return fmt.Errorf("OIDC.%s must not contain blank group names", list.name)
+			}
+		}
+	}
+	for _, domain := range o.AllowedDomains {
+		domain = strings.TrimSpace(domain)
+		if len(domain) > 253 {
+			return errors.New("OIDC.AllowedDomains must contain bare DNS names")
+		}
+		for label := range strings.SplitSeq(domain, ".") {
+			if !oidcDomainLabel.MatchString(label) {
+				return errors.New("OIDC.AllowedDomains must contain bare DNS names")
+			}
+		}
+	}
 	return nil
 }
 
@@ -69,4 +101,9 @@ func oidcDefaults() {
 	viper.SetDefault("oidc.clientsecret", "")
 	viper.SetDefault("oidc.redirecturl", "")
 	viper.SetDefault("oidc.maxsessionduration", 12*time.Hour)
+	viper.SetDefault("oidc.groupsclaim", "groups")
+	viper.SetDefault("oidc.admingroups", []string{})
+	viper.SetDefault("oidc.allowedgroups", []string{})
+	viper.SetDefault("oidc.alloweddomains", []string{})
+	viper.SetDefault("oidc.autocreateusers", true)
 }

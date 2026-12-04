@@ -10,7 +10,7 @@ func TestOIDCConfiguration(t *testing.T) {
 	Update(func(c *Options) { c.BaseURL = "https://music.example/music" })
 	valid := oidcOptions{Enabled: true, DisplayName: "PocketID", ClientID: "navidrome",
 		IssuerURL: "https://id.example", RedirectURL: "https://music.example/music/auth/oidc/callback",
-		MaxSessionDuration: time.Hour}
+		MaxSessionDuration: time.Hour, GroupsClaim: "groups"}
 	for _, test := range []struct {
 		name   string
 		change func(*oidcOptions)

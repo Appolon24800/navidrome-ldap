@@ -8,6 +8,7 @@ import (
 	"net/http"
 	"net/url"
 	"path"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -47,10 +48,17 @@ type oidcLogin struct {
 	maxAge time.Duration
 	secure bool
 
-	providerMu sync.Mutex
-	provider   *oidc.Provider
-	mu         sync.Mutex
-	pending    map[string]oidcTransaction
+	groupsClaim     string
+	adminGroups     []string
+	allowedGroups   []string
+	allowedDomains  []string
+	autoCreateUsers bool
+
+	providerMu          sync.Mutex
+	provider            *oidc.Provider
+	providerGroupsScope bool
+	mu                  sync.Mutex
+	pending             map[string]oidcTransaction
 }
 
 func newOIDCLogin(ds model.DataStore) *oidcLogin {
@@ -61,8 +69,10 @@ func newOIDCLogin(ds model.DataStore) *oidcLogin {
 		oauth: oauth2.Config{ClientID: o.ClientID, ClientSecret: o.ClientSecret,
 			RedirectURL: o.RedirectURL, Scopes: []string{oidc.ScopeOpenID, oidc.ScopeProfile, oidc.ScopeEmail}},
 		issuer: o.IssuerURL, origin: redirect.Scheme + "://" + strings.ToLower(redirect.Host), secure: redirect.Scheme == "https",
-		uiURL:   path.Join(conf.Server().BasePath, consts.URLPathUI) + "/#/login",
-		maxAge:  o.MaxSessionDuration,
+		uiURL:       path.Join(conf.Server().BasePath, consts.URLPathUI) + "/#/login",
+		maxAge:      o.MaxSessionDuration,
+		groupsClaim: o.GroupsClaim, adminGroups: o.AdminGroups, allowedGroups: o.AllowedGroups,
+		allowedDomains: o.AllowedDomains, autoCreateUsers: o.AutoCreateUsers,
 		pending: make(map[string]oidcTransaction),
 	}
 }
@@ -98,7 +108,8 @@ func (o *oidcLogin) discover(ctx context.Context) (*oidc.Provider, error) {
 		}
 		// A discovery response must not downgrade an HTTPS issuer's token exchange.
 		var metadata struct {
-			JWKSURL string `json:"jwks_uri"`
+			JWKSURL         string   `json:"jwks_uri"`
+			ScopesSupported []string `json:"scopes_supported"`
 		}
 		if err := p.Claims(&metadata); err != nil {
 			return nil, err
@@ -109,6 +120,7 @@ func (o *oidcLogin) discover(ctx context.Context) (*oidc.Provider, error) {
 				return nil, errors.New("invalid OIDC endpoint")
 			}
 		}
+		o.providerGroupsScope = slices.Contains(metadata.ScopesSupported, "groups")
 		o.provider = p
 	}
 	return o.provider, nil
@@ -185,6 +197,10 @@ func (o *oidcLogin) start(w http.ResponseWriter, r *http.Request) {
 	o.cookie(w, key, int(oidcFlowTTL.Seconds()))
 	cfg := o.oauth
 	cfg.Endpoint = p.Endpoint()
+	// Pocket ID requires the optional groups scope to put group membership in the ID token.
+	if o.providerGroupsScope && o.usesGroups() {
+		cfg.Scopes = append(slices.Clone(cfg.Scopes), "groups")
+	}
 	http.Redirect(w, r, cfg.AuthCodeURL(tx.state, oidc.Nonce(tx.nonce), oauth2.S256ChallengeOption(tx.verifier)), http.StatusFound)
 }
 
@@ -222,14 +238,21 @@ func (o *oidcLogin) callback(w http.ResponseWriter, r *http.Request) {
 		o.fail(w, r)
 		return
 	}
+	if o.usesGroups() {
+		var rawClaims map[string]json.RawMessage
+		if err := idToken.Claims(&rawClaims); err != nil {
+			o.fail(w, r)
+			return
+		}
+		claims.groups, claims.hasGroups = parseOIDCGroups(rawClaims[o.groupsClaim])
+	}
 	user, err := o.resolveUser(r.Context(), idToken.Subject, claims)
 	if err != nil {
 		log.Warn(r, "Could not resolve OIDC user")
 		o.fail(w, r)
 		return
 	}
-	// Only an opaque, one-use handle crosses the redirect. The ID/access tokens
-	// are discarded; existing account attributes and credentials are untouched.
+	// Only an opaque, one-use handle crosses the redirect so provider tokens stay server-side.
 	key, ok := o.remember(oidcTransaction{userID: user.ID, epoch: user.TokenEpoch,
 		expires: time.Now().Add(oidcHandoffTTL), deadline: time.Now().Add(o.maxAge)})
 	if !ok {
@@ -238,6 +261,10 @@ func (o *oidcLogin) callback(w http.ResponseWriter, r *http.Request) {
 	}
 	o.cookie(w, key, int(oidcHandoffTTL.Seconds()))
 	http.Redirect(w, r, o.uiURL+"?oidc=complete", http.StatusSeeOther)
+}
+
+func (o *oidcLogin) usesGroups() bool {
+	return len(o.allowedGroups) > 0 || len(o.adminGroups) > 0
 }
 
 func (o *oidcLogin) session(w http.ResponseWriter, r *http.Request) {
@@ -267,6 +294,12 @@ func (o *oidcLogin) session(w http.ResponseWriter, r *http.Request) {
 		log.Warn(r, "Could not update OIDC last login time")
 	}
 	payload := buildAuthPayload(user, "")
+	picture, err := o.ds.Property().DefaultGet(r.Context(), oidcUserKey("picture", o.issuer, user.ID), "")
+	if err != nil {
+		log.Warn(r, "Could not read the OIDC profile picture")
+	} else if picture != "" {
+		payload["avatar"] = picture
+	}
 	payload["token"] = token
 	w.Header().Set("Content-Type", "application/json")
 	if err := json.NewEncoder(w).Encode(payload); err != nil {
