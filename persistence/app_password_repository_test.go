@@ -4,6 +4,7 @@ import (
 	"context"
 	"time"
 
+	"github.com/navidrome/navidrome/db/sqlb"
 	"github.com/navidrome/navidrome/log"
 	"github.com/navidrome/navidrome/model"
 	. "github.com/onsi/ginkgo/v2"
@@ -18,7 +19,7 @@ var _ = Describe("AppPasswordRepository", func() {
 
 	BeforeEach(func() {
 		ctx = log.NewContext(GinkgoT().Context())
-		userRepo = NewUserRepository(GetDBXBuilder())
+		userRepo = newSQLStore(testDB()).User()
 		owner = model.User{
 			ID:          "ap-test-owner",
 			UserName:    "ap-test-owner",
@@ -26,10 +27,10 @@ var _ = Describe("AppPasswordRepository", func() {
 			NewPassword: "irrelevant",
 		}
 		Expect(userRepo.Put(ctx, &owner)).To(Succeed())
-		repo = NewAppPasswordRepository(GetDBXBuilder())
+		repo = newSQLStore(testDB()).AppPassword()
 		// Wipe any leftover rows from previous specs since the persistence
 		// suite shares one in-memory SQLite database across all tests.
-		_, err := GetDBXBuilder().NewQuery("DELETE FROM user_app_password").Execute()
+		_, err := sqlb.Expr("DELETE FROM user_app_password").Exec(ctx, testDB())
 		Expect(err).ToNot(HaveOccurred())
 	})
 

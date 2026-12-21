@@ -6,33 +6,20 @@ import (
 	"fmt"
 	"time"
 
-	. "github.com/Masterminds/squirrel"
+	. "github.com/navidrome/navidrome/db/sqlb"
 	"github.com/navidrome/navidrome/log"
 	"github.com/navidrome/navidrome/model"
 	"github.com/navidrome/navidrome/model/id"
 	"github.com/navidrome/navidrome/utils"
-	"github.com/pocketbase/dbx"
 )
 
 type appPasswordRepository struct {
 	sqlRepository
 }
 
-func NewAppPasswordRepository(db dbx.Builder) model.AppPasswordRepository {
-	r := &appPasswordRepository{}
-	r.db = db
-	r.tableName = "user_app_password"
-	// Ensure the shared encryption key has been initialized. The user
-	// repository normally does this on first use; in code paths that touch
-	// app passwords before any user repository is constructed we need it
-	// here too.
-	once.Do(func() {
-		ur := &userRepository{}
-		ur.db = db
-		ur.tableName = "user"
-		_ = ur.initPasswordEncryptionKey(context.Background())
-	})
-	return r
+// newAppPasswordRepository takes the user repository because creating that one loads the encryption key both use.
+func newAppPasswordRepository(db DBTX, _ model.UserRepository) model.AppPasswordRepository {
+	return &appPasswordRepository{newRepository[model.AppPassword](db, "user_app_password", tableConfig{})}
 }
 
 func (r *appPasswordRepository) Put(ctx context.Context, ap *model.AppPassword) error {
@@ -66,21 +53,14 @@ func (r *appPasswordRepository) Put(ctx context.Context, ap *model.AppPassword) 
 		ap.NewPassword = ""
 	}()
 
-	values, err := toSQLArgs(*ap)
-	if err != nil {
-		return fmt.Errorf("converting app password to SQL args: %w", err)
-	}
-	insert := Insert(r.tableName).SetMap(values)
-	if _, err := r.executeSQL(ctx, insert); err != nil {
-		return err
-	}
-	return nil
+	_, err = r.executeSQL(ctx, Insert(r.tableName).Model(ap))
+	return err
 }
 
 func (r *appPasswordRepository) Get(ctx context.Context, idVal string) (*model.AppPassword, error) {
 	sel := r.newSelect(ctx).Columns("*").Where(Eq{"id": idVal})
-	var res model.AppPassword
-	if err := r.queryOne(ctx, sel, &res); err != nil {
+	res, err := r.queryOne[model.AppPassword](ctx, sel)
+	if err != nil {
 		return nil, err
 	}
 	// Get is intended for callers who need metadata only (ownership checks,
@@ -92,8 +72,8 @@ func (r *appPasswordRepository) Get(ctx context.Context, idVal string) (*model.A
 
 func (r *appPasswordRepository) List(ctx context.Context, userID string) (model.AppPasswords, error) {
 	sel := r.newSelect(ctx).Columns("*").Where(Eq{"user_id": userID}).OrderBy("created_at DESC")
-	var res model.AppPasswords
-	if err := r.queryAll(ctx, sel, &res); err != nil {
+	res, err := r.queryAll[model.AppPasswords](ctx, sel)
+	if err != nil {
 		return nil, err
 	}
 	// Never expose the encrypted blob via List — it's only used internally.
@@ -107,8 +87,8 @@ func (r *appPasswordRepository) FindActiveByUser(ctx context.Context, userID str
 	sel := r.newSelect(ctx).Columns("*").
 		Where(Eq{"user_id": userID}).
 		Where(Eq{"revoked_at": nil})
-	var res model.AppPasswords
-	if err := r.queryAll(ctx, sel, &res); err != nil {
+	res, err := r.queryAll[model.AppPasswords](ctx, sel)
+	if err != nil {
 		return nil, err
 	}
 	for i := range res {
@@ -150,11 +130,11 @@ func (r *appPasswordRepository) Touch(ctx context.Context, idVal string) error {
 	// under a TOCTOU race (a request mid-auth completing after another
 	// request revokes the same app password). Misleading audit data
 	// otherwise.
-	now := time.Now().UTC()
+	now := time.Now()
 	upd := Update(r.tableName).
 		Where(Eq{"id": idVal}).
 		Where(Eq{"revoked_at": nil}).
-		Where(Or{Eq{"last_used_at": nil}, Expr("julianday(last_used_at) <= julianday(?)", now.Add(-5*time.Minute))}).
+		Where(Or{Eq{"last_used_at": nil}, LtOrEq{"last_used_at": now.Add(-5 * time.Minute)}}).
 		Set("last_used_at", now)
 	_, err := r.executeSQL(ctx, upd)
 	return err

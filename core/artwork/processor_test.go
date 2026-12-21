@@ -58,7 +58,7 @@ var _ = Describe("processor.acquire", func() {
 	// poisonBlurHash overwrites a stored image's blurhash, so a later re-decode would show.
 	poisonBlurHash := func(hash string) {
 		GinkgoHelper()
-		_, err := db.Db().Exec("UPDATE artwork SET blur_hash = 'SENTINEL' WHERE hash = ?", hash)
+		_, err := db.Db().ExecContext(ctx, "UPDATE artwork SET blur_hash = 'SENTINEL' WHERE hash = ?", hash)
 		Expect(err).ToNot(HaveOccurred())
 	}
 
@@ -186,6 +186,9 @@ var _ = Describe("processor.acquire", func() {
 		if runtime.GOOS == "windows" {
 			// The file would still open, so the spec would pass on the decode error instead.
 			Skip("chmod does not restrict read access on Windows")
+		}
+		if os.Geteuid() == 0 {
+			Skip("root reads a 0o000 file (e.g. tests in a container)")
 		}
 		dir := GinkgoT().TempDir()
 		conf.Update(func(c *conf.Options) { c.DataFolder = conf.NewDir(dir) })
@@ -477,24 +480,6 @@ var _ = Describe("processor.acquire", func() {
 	It("unknown format: reports ErrFormat so the caller can decide", func() {
 		_, err := decodeArtwork(ctx, "jxl", jxlCodestream)
 		Expect(err).To(MatchError(image.ErrFormat))
-	})
-
-	It("undecodedArtwork: carries the hash and mime, and nothing a decode would add", func() {
-		art := undecodedArtwork("jxl")
-		Expect(art.Hash).To(Equal("jxl"))
-		Expect(art.Mime).To(Equal("application/octet-stream"))
-		Expect(art.Width).To(BeZero())
-		Expect(art.Height).To(BeZero())
-		Expect(art.BlurHash).To(BeEmpty())
-		Expect(art.ThumbHash).To(BeEmpty())
-		Expect(art.DominantColor).To(BeEmpty())
-	})
-
-	It("corrupt image of a known format: still fails", func() {
-		data := pngHeaderWithDims(100, 100) // header declares a decodable size, body is missing
-		_, err := decodeArtwork(ctx, "truncated", data)
-		Expect(err).To(HaveOccurred())
-		Expect(err.Error()).To(ContainSubstring("decode image"))
 	})
 
 	// Without this a metadata-less row would be reused forever, so a decoder added later

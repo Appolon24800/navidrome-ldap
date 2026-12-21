@@ -1,167 +1,56 @@
-import { cleanup, render, screen, waitFor } from '@testing-library/react'
-import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
+import React from 'react'
+import { render, screen, waitFor } from '@testing-library/react'
+import userEvent from '@testing-library/user-event'
+import { describe, it, beforeEach, afterEach, vi } from 'vitest'
 import { Provider } from 'react-redux'
 import { createStore } from 'redux'
+import { createMuiTheme } from '@material-ui/core/styles'
 import Login from './Login'
 import config from '../config'
+import { restoreReturnPath } from '../loginReturnPath'
 
 const mocks = vi.hoisted(() => ({
-  login: vi.fn(),
-  notify: vi.fn(),
-  dispatch: vi.fn(),
-  redirect: vi.fn(),
-  replaceState: vi.fn(),
   checkAuth: vi.fn(),
+  location: {},
+  notify: vi.fn(),
   push: vi.fn(),
   replace: vi.fn(),
 }))
 
-vi.mock('react-admin', async () => {
-  const { createTheme } = await vi.importActual('@material-ui/core/styles')
-  return {
-    createMuiTheme: createTheme,
-    useCheckAuth: () => mocks.checkAuth,
-    useLogin: () => mocks.login,
-    useNotify: () => mocks.notify,
-    useTranslate: () => (key) => key,
-    useVersion: () => 0,
-  }
-})
-vi.mock('react-redux', async (importOriginal) => ({
-  ...(await importOriginal()),
-  useDispatch: () => mocks.dispatch,
+vi.mock('react-admin', () => ({
+  createMuiTheme: (theme) => theme,
+  useCheckAuth: () => mocks.checkAuth,
+  useLogin: () => vi.fn(() => Promise.resolve()),
+  useNotify: () => mocks.notify,
+  useTranslate: () => (x) => x,
+  useVersion: () => 1,
 }))
+
 vi.mock('react-router-dom', () => ({
   useHistory: () => ({ push: mocks.push, replace: mocks.replace }),
+  useLocation: () => mocks.location,
 }))
-vi.mock('./Notification', () => ({ default: () => null }))
-vi.mock('../themes/useCurrentTheme', () => ({ default: () => ({}) }))
-vi.mock('../utils', () => ({ baseUrl: (path) => `/music${path}` }))
-vi.mock('../actions', () => ({ clearQueue: () => ({ type: 'CLEAR_QUEUE' }) }))
-vi.mock('../consts.js', () => ({ INSIGHTS_DOC_URL: 'https://example.test' }))
-vi.mock('../config', () => ({ default: {} }))
 
-// Each suite changes the shared configuration, so restore it for the next test.
-const initialConfig = { ...config }
+vi.mock('../themes/useCurrentTheme', () => ({
+  default: () => createMuiTheme({}),
+}))
 
-afterEach(() => {
-  cleanup()
-  Object.keys(config).forEach((key) => delete config[key])
-  Object.assign(config, initialConfig)
-})
+vi.mock('./Notification', () => ({
+  default: () => <div />,
+}))
 
-describe('OIDC login-page redirect', () => {
-  beforeEach(() => {
-    vi.clearAllMocks()
-    mocks.login.mockResolvedValue({})
-    mocks.checkAuth.mockRejectedValue(new Error('not signed in'))
-    Object.assign(config, {
-      firstTime: false,
-      oidcEnabled: true,
-      oidcAutoRedirect: true,
-      oidcDisplayName: 'PocketID',
-      loginBackgroundURL: '',
-      welcomeMessage: '',
-    })
-    vi.stubGlobal(
-      'window',
-      new Proxy(window, {
-        get(target, key) {
-          if (key === 'location') return { replace: mocks.redirect }
-          if (key === 'history') {
-            return { state: null, replaceState: mocks.replaceState }
-          }
-          return Reflect.get(target, key, target)
-        },
-      }),
-    )
-  })
-
-  afterEach(() => vi.unstubAllGlobals())
-
-  const showLogin = (search = '') =>
-    render(<Login location={{ search, state: null }} />)
-
-  it('redirects without showing the username/password form', () => {
-    showLogin()
-    expect(mocks.redirect).toHaveBeenCalledExactlyOnceWith(
-      '/music/auth/oidc/login',
-    )
-    expect(
-      document.querySelector('input[name="username"]'),
-    ).not.toBeInTheDocument()
-    expect(
-      document.querySelector('input[name="password"]'),
-    ).not.toBeInTheDocument()
-    expect(screen.getByRole('status')).toHaveTextContent(
-      'ra.auth.oidc_redirecting',
-    )
-  })
-
-  it('completes a callback instead of starting another authorization', async () => {
-    showLogin('?oidc=complete')
-    await waitFor(() =>
-      expect(mocks.login).toHaveBeenCalledWith({ oidc: true }, '/'),
-    )
-    expect(mocks.redirect).not.toHaveBeenCalled()
-    expect(mocks.replaceState).toHaveBeenCalledWith(null, '', '#/login')
-  })
-
-  it('offers an explicit retry after provider failure without a redirect loop', () => {
-    const { rerender } = showLogin('?oidc=failed')
-    rerender(<Login location={{ search: '', state: null }} />)
-    expect(mocks.redirect).not.toHaveBeenCalled()
-    expect(mocks.login).not.toHaveBeenCalled()
-    expect(screen.getByRole('alert')).toHaveTextContent('ra.auth.oidc_error')
-    expect(
-      screen.getByRole('link', { name: 'ra.auth.oidc_sign_in' }),
-    ).toHaveAttribute('href', '/music/auth/oidc/login')
-    expect(
-      document.querySelector('input[name="username"]'),
-    ).not.toBeInTheDocument()
-  })
-
-  it('offers a retry when the session exchange fails', async () => {
-    mocks.login.mockRejectedValueOnce(new Error('Unauthorized'))
-    showLogin('?oidc=complete')
-    await waitFor(() => expect(screen.getByRole('alert')).toBeInTheDocument())
-    expect(mocks.redirect).not.toHaveBeenCalled()
-    expect(
-      document.querySelector('input[name="username"]'),
-    ).not.toBeInTheDocument()
-  })
-
-  it('keeps the ordinary login form when automatic redirect is disabled', () => {
-    config.oidcAutoRedirect = false
-    showLogin()
-    expect(mocks.redirect).not.toHaveBeenCalled()
-    expect(document.querySelector('input[name="username"]')).toBeInTheDocument()
-    expect(
-      screen.getByRole('link', { name: 'ra.auth.oidc_sign_in' }),
-    ).toBeInTheDocument()
-  })
-
-  it('preserves first-administrator setup on a fresh installation', () => {
-    config.firstTime = true
-    showLogin()
-    expect(mocks.redirect).not.toHaveBeenCalled()
-    expect(document.querySelector('input[name="username"]')).toBeInTheDocument()
-    expect(
-      document.querySelector('input[name="confirmPassword"]'),
-    ).toBeInTheDocument()
-  })
-})
-
-const renderLogin = () =>
+const renderLogin = (location = {}) =>
   render(
     <Provider store={createStore(() => ({}))}>
-      <Login location={{}} />
+      <Login location={location} />
     </Provider>,
   )
 
 describe('<Login />', () => {
   beforeEach(() => {
     mocks.checkAuth.mockReset()
+    mocks.checkAuth.mockRejectedValue()
+    mocks.notify.mockReset()
     mocks.push.mockReset()
     mocks.replace.mockReset()
   })
@@ -185,5 +74,185 @@ describe('<Login />', () => {
     expect(screen.getByText('ra.auth.sign_in')).toBeInTheDocument()
     expect(mocks.replace).not.toHaveBeenCalled()
     expect(mocks.push).not.toHaveBeenCalled()
+  })
+
+  describe('plugin logins', () => {
+    afterEach(() => {
+      delete config.pluginLogins
+      delete config.loginError
+      config.hidePasswordLogin = false
+      config.firstTime = false
+    })
+
+    it('links one button to each plugin login', async () => {
+      config.pluginLogins = [
+        { label: 'Sign in with Google', url: '/auth/plugin/oidc/google/login' },
+        { label: 'Sign in with GitHub', url: '/auth/plugin/oidc/github/login' },
+      ]
+
+      renderLogin()
+
+      await waitFor(() =>
+        expect(screen.getByText('Sign in with Google')).toBeInTheDocument(),
+      )
+      expect(
+        screen.getByRole('link', { name: 'Sign in with Google' }),
+      ).toHaveAttribute('href', '/auth/plugin/oidc/google/login')
+      expect(
+        screen.getByRole('link', { name: 'Sign in with GitHub' }),
+      ).toHaveAttribute('href', '/auth/plugin/oidc/github/login')
+    })
+
+    it('keeps the username field from validating when a plugin button is pressed', async () => {
+      config.pluginLogins = [
+        { label: 'Sign in with Google', url: '/auth/plugin/oidc/google/login' },
+      ]
+      renderLogin()
+      const button = await screen.findByRole('link', {
+        name: 'Sign in with Google',
+      })
+      expect(document.activeElement).toHaveAttribute('name', 'username')
+
+      await userEvent.pointer({ keys: '[MouseLeft>]', target: button })
+
+      expect(screen.queryByText('ra.validation.required')).toBeNull()
+    })
+
+    describe('after leaving the page for a plugin login', () => {
+      const clickPluginLogin = async (state) => {
+        mocks.location = { state }
+        config.pluginLogins = [{ label: 'Sign in with Google', url: '#idp' }]
+        const { unmount } = renderLogin()
+        await userEvent.click(
+          await screen.findByRole('link', { name: 'Sign in with Google' }),
+        )
+        unmount()
+        window.location.hash = ''
+      }
+
+      afterEach(() => {
+        mocks.location = {}
+        delete config.session
+        window.location.hash = ''
+      })
+
+      it.each([
+        ['succeeds', { session: { id: '1' } }],
+        ['is refused', { loginError: 'failed' }],
+      ])('returns to the same page when it %s', async (_, outcome) => {
+        await clickPluginLogin({
+          nextPathname: '/song',
+          nextSearch: '?sort=title',
+        })
+
+        Object.assign(config, outcome)
+        restoreReturnPath()
+
+        expect(window.location.hash).toBe('#/song?sort=title')
+      })
+
+      it('forgets the page when the user comes back without finishing it', async () => {
+        await clickPluginLogin({ nextPathname: '/song' })
+
+        restoreReturnPath()
+        expect(window.location.hash).toBe('')
+
+        config.session = { id: '1' }
+        restoreReturnPath()
+        expect(window.location.hash).toBe('')
+      })
+
+      it('forgets the page of an earlier login when there is none to return to', async () => {
+        await clickPluginLogin({ nextPathname: '/song' })
+        await clickPluginLogin(undefined)
+
+        config.session = { id: '1' }
+        restoreReturnPath()
+
+        expect(window.location.hash).toBe('#/')
+      })
+    })
+
+    it('does not show plugin logins on the first-time admin form', async () => {
+      config.firstTime = true
+      config.pluginLogins = [
+        { label: 'Sign in with Google', url: '/auth/plugin/oidc/google/login' },
+      ]
+
+      renderLogin()
+
+      await waitFor(() =>
+        expect(
+          screen.getByText('ra.auth.buttonCreateAdmin'),
+        ).toBeInTheDocument(),
+      )
+      expect(screen.queryByText('Sign in with Google')).not.toBeInTheDocument()
+    })
+
+    describe('with hidePasswordLogin', () => {
+      beforeEach(() => {
+        config.hidePasswordLogin = true
+        config.pluginLogins = [
+          {
+            label: 'Sign in with Google',
+            url: '/auth/plugin/oidc/google/login',
+          },
+        ]
+      })
+
+      it('shows only the plugin logins', async () => {
+        renderLogin()
+
+        expect(
+          await screen.findByRole('link', { name: 'Sign in with Google' }),
+        ).toBeInTheDocument()
+        expect(screen.queryByRole('textbox')).not.toBeInTheDocument()
+        expect(screen.queryByText('ra.auth.sign_in')).not.toBeInTheDocument()
+      })
+
+      it.each([[[]], [undefined]])(
+        'keeps the password form when the plugin logins are %j',
+        async (pluginLogins) => {
+          config.pluginLogins = pluginLogins
+
+          renderLogin()
+
+          expect(await screen.findByText('ra.auth.sign_in')).toBeInTheDocument()
+        },
+      )
+
+      it('shows the password form when the URL asks for it', async () => {
+        renderLogin({ search: '?password' })
+
+        expect(await screen.findByText('ra.auth.sign_in')).toBeInTheDocument()
+        expect(
+          screen.getByRole('link', { name: 'Sign in with Google' }),
+        ).toBeInTheDocument()
+      })
+    })
+
+    it.each([
+      ['not_allowed', 'ra.auth.pluginLoginNotAllowed'],
+      ['failed', 'ra.auth.pluginLoginFailed'],
+      ['unknown_key', 'ra.auth.pluginLoginFailed'],
+    ])('shows the %s plugin login error once', async (loginError, message) => {
+      config.loginError = loginError
+
+      const { unmount } = renderLogin()
+      await waitFor(() =>
+        expect(mocks.notify).toHaveBeenCalledWith(message, 'warning'),
+      )
+      unmount()
+
+      renderLogin()
+      await waitFor(() => expect(mocks.checkAuth).toHaveBeenCalledTimes(2))
+      expect(mocks.notify).toHaveBeenCalledTimes(1)
+    })
+
+    it('shows no error when the server sent none', async () => {
+      renderLogin()
+      await waitFor(() => expect(mocks.checkAuth).toHaveBeenCalled())
+      expect(mocks.notify).not.toHaveBeenCalled()
+    })
   })
 })

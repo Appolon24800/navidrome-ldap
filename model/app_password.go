@@ -15,14 +15,14 @@ import (
 // never serialized to JSON. NewPassword carries the plaintext from caller to
 // repository on Put and is encrypted at rest, mirroring the User model.
 type AppPassword struct {
-	ID          string     `structs:"id" json:"id"`
-	UserID      string     `structs:"user_id" json:"userId"`
-	Name        string     `structs:"name" json:"name"`
-	Password    string     `structs:"-" json:"-"`
-	NewPassword string     `structs:"password,omitempty" json:"-"`
-	CreatedAt   time.Time  `structs:"created_at" json:"createdAt"`
-	LastUsedAt  *time.Time `structs:"last_used_at" json:"lastUsedAt,omitempty"`
-	RevokedAt   *time.Time `structs:"revoked_at" json:"revokedAt,omitempty"`
+	ID          string     `db:"id" json:"id"`
+	UserID      string     `db:"user_id" json:"userId"`
+	Name        string     `db:"name" json:"name"`
+	Password    string     `db:",readonly" json:"-"`
+	NewPassword string     `db:"password,omitempty,writeonly" json:"-"`
+	CreatedAt   time.Time  `db:"created_at" json:"createdAt"`
+	LastUsedAt  *time.Time `db:"last_used_at" json:"lastUsedAt,omitempty"`
+	RevokedAt   *time.Time `db:"revoked_at" json:"revokedAt,omitempty"`
 }
 
 // IsActive reports whether the app password has not been revoked.

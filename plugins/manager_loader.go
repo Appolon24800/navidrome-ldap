@@ -26,18 +26,7 @@ type serviceContext struct {
 	config      map[string]string
 	users       userAccess
 	libraries   libraryAccess
-}
-
-// baseCtx returns the manager's lifecycle context, for host services that
-// outlive the plugin call that created them. It falls back to
-// context.Background() when the manager was never started, which is the case
-// for CLI commands (e.g. `navidrome plugin enable`) that load plugins without
-// calling Start.
-func (c *serviceContext) baseCtx() context.Context {
-	if c.manager.ctx == nil {
-		return context.Background()
-	}
-	return c.manager.ctx
+	hostLimit   hostLimit
 }
 
 // hostServiceEntry defines a host service for table-driven registration.
@@ -79,7 +68,7 @@ var hostServices = []hostServiceEntry{
 		hasPermission: func(p *Permissions) bool { return p != nil && p.Websocket != nil },
 		create: func(ctx *serviceContext) ([]extism.HostFunction, io.Closer, error) {
 			perm := ctx.permissions.Websocket
-			service := newWebSocketService(ctx.baseCtx(), ctx.pluginName, ctx.manager, perm)
+			service := newWebSocketService(ctx.manager.lifecycleCtx(), ctx.pluginName, ctx.manager, perm, ctx.hostLimit)
 			return host.RegisterWebSocketHostFunctions(service), service, nil
 		},
 	},
@@ -113,7 +102,7 @@ var hostServices = []hostServiceEntry{
 		hasPermission: func(p *Permissions) bool { return p != nil && p.Kvstore != nil },
 		create: func(ctx *serviceContext) ([]extism.HostFunction, io.Closer, error) {
 			perm := ctx.permissions.Kvstore
-			service, err := newKVStoreService(ctx.baseCtx(), ctx.pluginName, perm)
+			service, err := newKVStoreService(ctx.manager.lifecycleCtx(), ctx.pluginName, perm)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -146,7 +135,7 @@ var hostServices = []hostServiceEntry{
 		hasPermission: func(p *Permissions) bool { return p != nil && p.Http != nil },
 		create: func(ctx *serviceContext) ([]extism.HostFunction, io.Closer, error) {
 			perm := ctx.permissions.Http
-			service := newHTTPService(ctx.pluginName, perm)
+			service := newHTTPService(ctx.pluginName, perm, ctx.hostLimit)
 			return host.RegisterHTTPHostFunctions(service), service, nil
 		},
 	},
@@ -159,7 +148,7 @@ var hostServices = []hostServiceEntry{
 			if perm.MaxConcurrency > 0 {
 				maxConcurrency = int32(perm.MaxConcurrency)
 			}
-			service, err := newTaskQueueService(ctx.baseCtx(), ctx.pluginName, ctx.manager, maxConcurrency)
+			service, err := newTaskQueueService(ctx.manager.lifecycleCtx(), ctx.pluginName, ctx.manager, maxConcurrency)
 			if err != nil {
 				return nil, nil, err
 			}
@@ -174,7 +163,7 @@ var hostServices = []hostServiceEntry{
 			if err != nil {
 				return nil, nil, err
 			}
-			return host.RegisterStorageHostFunctions(service), nil, nil
+			return host.RegisterStorageHostFunctions(service), service, nil
 		},
 	},
 	{
@@ -189,7 +178,7 @@ var hostServices = []hostServiceEntry{
 
 // extractManifest reads manifest from an .ndp package and computes its SHA-256 hash.
 // This is a lightweight operation used for plugin discovery and change detection.
-// Unlike the old implementation, this does NOT compile the wasm - just reads the manifest JSON.
+// It does not compile the wasm.
 func (m *Manager) extractManifest(ndpPath string) (*PluginMetadata, error) {
 	if m.stopped.Load() {
 		return nil, errors.New("manager is stopped")
@@ -290,8 +279,7 @@ func (m *Manager) loadEnabledPlugins(ctx context.Context) error {
 // loadPluginWithConfig loads a plugin with configuration from DB.
 // The p.Path should point to an .ndp package file.
 func (m *Manager) loadPluginWithConfig(p *model.Plugin) error {
-	// NewContext falls back to context.Background() when m.ctx is nil (unstarted manager)
-	ctx := log.NewContext(m.ctx, "plugin", p.ID)
+	ctx := log.NewContext(m.lifecycleCtx(), "plugin", p.ID)
 
 	if m.stopped.Load() {
 		return errors.New("manager is stopped")
@@ -333,6 +321,11 @@ func (m *Manager) loadPluginWithConfig(p *model.Plugin) error {
 	}
 	libraries := newLibraryAccess(allowedLibraries, p.AllLibraries)
 
+	limit, err := newHostLimit(p.AllowedHosts, p.RestrictHosts)
+	if err != nil {
+		return err
+	}
+
 	// Open the .ndp package to get manifest and wasm bytes
 	pkg, err := openPackage(p.Path)
 	if err != nil {
@@ -341,14 +334,14 @@ func (m *Manager) loadPluginWithConfig(p *model.Plugin) error {
 
 	pluginManifest := buildExtismManifest(pkg, pluginConfig)
 
-	// Configure filesystem access for library permission, applied per instance
+	// Filesystem access for the library and storage permissions, applied per instance
 	var fsConfig wazero.FSConfig
 	if pkg.Manifest.HasLibraryFilesystemPermission() || pkg.Manifest.HasStoragePermission() {
 		mounts := []mount{}
 
 		if pkg.Manifest.HasLibraryFilesystemPermission() {
 			adminCtx := adminContext(ctx)
-			allLibs, err := m.ds.Library().GetAll(adminCtx)
+			allLibs, err := m.ds.Library().GetAll(adminCtx, model.QueryOptions{Sort: "id"})
 			if err != nil {
 				return fmt.Errorf("failed to get libraries for filesystem access: %w", err)
 			}
@@ -388,6 +381,7 @@ func (m *Manager) loadPluginWithConfig(p *model.Plugin) error {
 		config:      pluginConfig,
 		users:       users,
 		libraries:   libraries,
+		hostLimit:   limit,
 	}
 	for _, entry := range hostServices {
 		if entry.hasPermission(pkg.Manifest.Permissions) {
@@ -435,18 +429,20 @@ func (m *Manager) loadPluginWithConfig(p *model.Plugin) error {
 
 	streams := newStreamTable()
 	loadedPlugin := &plugin{
-		name:         p.ID,
-		path:         p.Path,
-		manifest:     pkg.Manifest,
-		compiled:     compiled,
-		capabilities: capabilities,
-		closers:      append(closers, streams),
-		metrics:      m.metrics,
-		users:        users,
-		libraries:    libraries,
-		fsConfig:     fsConfig,
-		lyricsSem:    make(chan struct{}, maxConcurrentLyricsCalls),
-		streams:      streams,
+		name:           p.ID,
+		path:           p.Path,
+		manifest:       pkg.Manifest,
+		compiled:       compiled,
+		capabilities:   capabilities,
+		closers:        append(closers, streams),
+		metrics:        m.metrics,
+		users:          users,
+		libraries:      libraries,
+		linkByUsername: p.LinkByUsername,
+		createUsers:    p.CreateUsers,
+		fsConfig:       fsConfig,
+		lyricsSem:      make(chan struct{}, maxConcurrentLyricsCalls),
+		streams:        streams,
 	}
 	m.mu.Lock()
 	m.plugins[p.ID] = loadedPlugin
@@ -502,7 +498,7 @@ func parsePluginConfig(configJSON string) (map[string]string, error) {
 var extismMaxMemoryPages uint32
 
 // buildExtismManifest describes the plugin to extism. It must never set AllowedPaths (extism would replace our
-// jailed FSConfig) nor AllowedHosts (extism's http_request has no SSRF guard; plugins must use host.HTTPSend).
+// jailed FSConfig) nor AllowedHosts (extism's http_request has no SSRF guard; plugins must use the HTTP host service).
 func buildExtismManifest(pkg *ndpPackage, pluginConfig map[string]string) extism.Manifest {
 	m := extism.Manifest{
 		Wasm:   []extism.Wasm{extism.WasmData{Data: pkg.WasmBytes, Name: "main"}},

@@ -15,7 +15,7 @@ import (
 	"github.com/navidrome/navidrome/utils/str"
 )
 
-func (md Metadata) ToMediaFile(lib model.Library, folderID string) model.MediaFile {
+func (md Metadata) ToMediaFile(ctx context.Context, lib model.Library, folderID string) model.MediaFile {
 	mf := model.MediaFile{
 		LibraryID: lib.ID,
 		FolderID:  folderID,
@@ -42,7 +42,7 @@ func (md Metadata) ToMediaFile(lib model.Library, folderID string) model.MediaFi
 			mf.BPM = new(int(r))
 		}
 	}
-	mf.Lyrics = md.mapLyrics()
+	mf.Lyrics = md.mapLyrics(ctx)
 	mf.ExplicitStatus = md.mapExplicitStatusTag()
 	md.mapMovementNumbers(mf.Tags)
 
@@ -74,9 +74,9 @@ func (md Metadata) ToMediaFile(lib model.Library, folderID string) model.MediaFi
 		mf.BitDepth = new(bd)
 	}
 	mf.Channels = md.AudioProperties().Channels
-	mf.Codec = md.AudioProperties().Codec
 	mf.Path = md.FilePath()
 	mf.Suffix = md.Suffix()
+	mf.Codec = cmp.Or(strings.ToLower(md.AudioProperties().Codec), codecFromSuffix(mf.Suffix, md.AudioProperties().BitDepth))
 	mf.Size = md.Size()
 	mf.BirthTime = md.BirthTime()
 	mf.UpdatedAt = md.ModTime()
@@ -159,12 +159,12 @@ func (md Metadata) mapMovementNumbers(tags model.Tags) {
 	}
 }
 
-func (md Metadata) mapLyrics() string {
+func (md Metadata) mapLyrics(ctx context.Context) string {
 	rawLyrics := md.Pairs(model.TagLyrics)
 
 	lyricList := make(model.LyricList, 0, len(rawLyrics))
 
-	ctx := log.NewContext(context.Background(), "file", md.filePath)
+	ctx = log.NewContext(ctx, "file", md.filePath)
 	for _, raw := range rawLyrics {
 		lang := raw.Key()
 		text := raw.Value()
@@ -183,7 +183,7 @@ func (md Metadata) mapLyrics() string {
 
 	res, err := json.Marshal(lyricList)
 	if err != nil {
-		log.Warn("Unexpected error occurred when serializing lyrics", "file", md.filePath, err)
+		log.Warn(ctx, "Unexpected error occurred when serializing lyrics", err)
 		return ""
 	}
 	return string(res)
@@ -217,4 +217,47 @@ func (md Metadata) mapDates() (date Date, originalDate Date, releaseDate Date) {
 	// when there's no Date, first fall back to Original Date, then to Release Date.
 	date = cmp.Or(date, originalDate, releaseDate)
 	return date, originalDate, releaseDate
+}
+
+// codecFromSuffix guesses the codec from the file extension, for files whose codec TagLib cannot name.
+func codecFromSuffix(suffix string, bitDepth int) string {
+	switch strings.ToLower(suffix) {
+	case "mp3", "mpga":
+		return "mp3"
+	case "mp2":
+		return "mp2"
+	case "ogg", "oga":
+		return "vorbis"
+	case "opus":
+		return "opus"
+	case "mpc":
+		return "mpc"
+	case "wma":
+		return "wma"
+	case "flac":
+		return "flac"
+	case "wav", "aif", "aiff", "aifc":
+		return "pcm"
+	case "ape":
+		return "ape"
+	case "wv", "wvp":
+		return "wv"
+	case "tta":
+		return "tta"
+	case "tak":
+		return "tak"
+	case "shn":
+		return "shn"
+	case "dsf", "dff":
+		return "dsd"
+	case "m4a":
+		if bitDepth > 0 {
+			return "alac"
+		}
+		return "aac"
+	case "m4b", "m4p", "m4r":
+		return "aac"
+	default:
+		return ""
+	}
 }

@@ -91,7 +91,7 @@ func putLibraries(ds model.DataStore, libs ...model.Library) {
 			restore()
 		}
 		Expect(ds.Library().Put(ctx, &lib)).To(Succeed())
-		_, err := db.Db().Exec(`UPDATE library SET total_songs = ?, total_albums = ?, total_artists = ?,
+		_, err := db.Db().ExecContext(ctx, `UPDATE library SET total_songs = ?, total_albums = ?, total_artists = ?,
 			total_size = ?, total_duration = ? WHERE id = ?`,
 			lib.TotalSongs, lib.TotalAlbums, lib.TotalArtists, lib.TotalSize, lib.TotalDuration, lib.ID)
 		Expect(err).ToNot(HaveOccurred())
@@ -106,7 +106,7 @@ func stubLocalhostDNS() {
 
 // createTestManager creates a new plugin Manager with the given plugin config.
 // It creates a temp directory, copies the test-metadata-agent plugin, and starts the manager.
-// Returns the manager, temp directory path, and a cleanup function.
+// It returns the manager and the temp directory path.
 func createTestManager(pluginConfig map[string]map[string]string) (*Manager, string) {
 	return createTestManagerWithPlugins(pluginConfig, "test-metadata-agent"+PackageExtension)
 }
@@ -177,17 +177,17 @@ func createTestManagerWithPluginsAndMetrics(pluginConfig map[string]map[string]s
 	err = manager.Start(GinkgoT().Context())
 	Expect(err).ToNot(HaveOccurred())
 
-	DeferCleanup(func() {
-		_ = manager.Stop()
+	DeferCleanup(func(ctx SpecContext) {
+		_ = manager.Stop(ctx)
 		_ = os.RemoveAll(tmpDir)
 	})
 
 	return manager, tmpDir
 }
 
-var _ = SynchronizedBeforeSuite(func() {
-	// Build once: the testdata Makefile is not safe to run concurrently.
-	buildTestPlugins(testDataDir)
+var _ = SynchronizedBeforeSuite(func(ctx SpecContext) {
+	// Build once: concurrent builds would write the same temp files.
+	buildTestPlugins(ctx, testDataDir)
 }, func() {
 	// Get testdata directory (where test plugin .ndp packages live)
 	_, currentFile, _, ok := runtime.Caller(0)
@@ -201,9 +201,9 @@ var _ = SynchronizedBeforeSuite(func() {
 	Expect(err).ToNot(HaveOccurred())
 })
 
-var _ = AfterSuite(func() {
+var _ = AfterSuite(func(ctx SpecContext) {
 	if testManager != nil {
-		_ = testManager.Stop()
+		_ = testManager.Stop(ctx)
 	}
 	if tmpPluginsDir != "" {
 		_ = os.RemoveAll(tmpPluginsDir)

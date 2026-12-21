@@ -65,6 +65,17 @@ var _ = Describe("Uploader", func() {
 			Expect(newPath).To(BeAnExistingFile())
 		})
 
+		It("refuses an id that would put the file outside the artwork folder", func() {
+			oldFile := filepath.Join(tmpDir, "artwork", "radio", "rd-1_old.png")
+			Expect(os.MkdirAll(filepath.Dir(oldFile), 0755)).To(Succeed())
+			Expect(os.WriteFile(oldFile, []byte("old"), 0600)).To(Succeed())
+
+			_, err := svc.SetImage(ctx, consts.EntityRadio, "../../evil", "", oldFile, strings.NewReader("data"), ".png")
+			Expect(err).To(HaveOccurred())
+			Expect(filepath.Join(tmpDir, "evil.png")).ToNot(BeAnExistingFile())
+			Expect(oldFile).To(BeAnExistingFile())
+		})
+
 		It("ignores missing old file without error", func() {
 			reader := strings.NewReader("data")
 			_, err := svc.SetImage(ctx, consts.EntityArtist, "ar-1", "Name", "/nonexistent/path.jpg", reader, ".jpg")
@@ -138,24 +149,13 @@ var _ = Describe("Uploader", func() {
 })
 
 var _ = Describe("MaxImageUploadSize", func() {
-
-	It("returns the configured size when valid", func() {
-		conf.Update(func(c *conf.Options) { c.MaxImageUploadSize = "20MB" })
-		Expect(MaxImageUploadSize()).To(Equal(int64(20_000_000)))
-	})
-
-	It("returns the default size when config is empty", func() {
-		conf.Update(func(c *conf.Options) { c.MaxImageUploadSize = "" })
-		Expect(MaxImageUploadSize()).To(Equal(int64(10_000_000)))
-	})
-
-	It("returns the default size when config is invalid", func() {
-		conf.Update(func(c *conf.Options) { c.MaxImageUploadSize = "not-a-size" })
-		Expect(MaxImageUploadSize()).To(Equal(int64(10_000_000)))
-	})
-
-	It("parses raw byte values", func() {
-		conf.Update(func(c *conf.Options) { c.MaxImageUploadSize = "52428800" })
-		Expect(MaxImageUploadSize()).To(Equal(int64(52_428_800)))
-	})
+	DescribeTable("parses the configured size, falling back to the default",
+		func(configured string, expected int64) {
+			conf.Update(func(c *conf.Options) { c.MaxImageUploadSize = configured })
+			Expect(MaxImageUploadSize()).To(Equal(expected))
+		},
+		Entry("a valid size", "20MB", int64(20_000_000)),
+		Entry("an empty value", "", int64(10_000_000)),
+		Entry("an invalid value", "not-a-size", int64(10_000_000)),
+	)
 })

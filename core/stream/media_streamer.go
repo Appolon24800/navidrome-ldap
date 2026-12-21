@@ -206,7 +206,7 @@ func (s *Stream) Serve(ctx context.Context, w http.ResponseWriter, r *http.Reque
 			return 0, fmt.Errorf("sending transcoded file: %w", err)
 		}
 		// The 200 is already sent, so dropping the connection is the only way to say "truncated".
-		panic(http.ErrAbortHandler) //nolint:forbidigo
+		panic(http.ErrAbortHandler)
 	}
 	if c == 0 {
 		// Nothing is sent yet, so drop the estimate instead of padding a body that holds no audio.
@@ -322,9 +322,8 @@ func NewTranscodingCache() TranscodingCache {
 				log.Error(ctx, "Error starting transcoder", "id", job.mf.ID, err)
 				return nil, os.ErrInvalid
 			}
-			// Tie the slot to the ffmpeg process: copyAndClose calls Close
-			// on this reader after io.Copy returns, which is exactly when
-			// ffmpeg has exited (either EOF or context cancellation).
+			// Closing the reader releases the slot. The cache closes it when its copy ends;
+			// if the cache is not available, the caller does.
 			return &releasingReadCloser{ReadCloser: out, release: release}, nil
 		})
 }

@@ -17,6 +17,7 @@ import (
 	"github.com/navidrome/navidrome/conf/configtest"
 	"github.com/navidrome/navidrome/core/storage"
 	"github.com/navidrome/navidrome/db"
+	"github.com/navidrome/navidrome/db/sqlb"
 	"github.com/navidrome/navidrome/log"
 	"github.com/navidrome/navidrome/model"
 	"github.com/navidrome/navidrome/model/metadata"
@@ -135,7 +136,13 @@ func useLibrary(ctx context.Context, ds model.DataStore, root string) {
 // putFolder stores library 1's folder at rel holding images, and returns its ID.
 func putFolder(ctx context.Context, ds model.DataStore, rel string, images ...string) string {
 	GinkgoHelper()
-	lib, err := ds.Library().Get(ctx, model.DefaultLibraryID)
+	return putLibraryFolder(ctx, ds, model.DefaultLibraryID, rel, images...)
+}
+
+// putLibraryFolder stores libID's folder at rel holding images, and returns its ID.
+func putLibraryFolder(ctx context.Context, ds model.DataStore, libID int, rel string, images ...string) string {
+	GinkgoHelper()
+	lib, err := ds.Library().Get(ctx, libID)
 	Expect(err).ToNot(HaveOccurred())
 	f := model.NewFolder(*lib, rel)
 	f.ImageFiles = images
@@ -158,7 +165,7 @@ func putArtistAlbums(ctx context.Context, ds model.DataStore, ar model.Artist, a
 func putRadio(ctx context.Context, ds model.DataStore, rd model.Radio) {
 	GinkgoHelper()
 	Expect(ds.Radio().Put(asAdmin(ctx), &rd)).To(Succeed())
-	unqueue(model.KindRadioArtwork, rd.ID)
+	unqueue(ctx, model.KindRadioArtwork, rd.ID)
 }
 
 // putPlaylist stores a testAdmin playlist with one track per album, without the cover rebuild its
@@ -172,12 +179,12 @@ func putPlaylist(ctx context.Context, ds model.DataStore, pls model.Playlist, al
 		pls.Tracks = append(pls.Tracks, model.PlaylistTrack{MediaFileID: mf.ID, MediaFile: mf})
 	}
 	Expect(ds.Playlist().Put(asAdmin(ctx), &pls)).To(Succeed())
-	unqueue(model.KindPlaylistArtwork, pls.ID)
+	unqueue(ctx, model.KindPlaylistArtwork, pls.ID)
 }
 
-func unqueue(kind model.Kind, id string) {
+func unqueue(ctx context.Context, kind model.Kind, id string) {
 	GinkgoHelper()
-	_, err := db.Db().Exec("DELETE FROM artwork_queue WHERE item_kind = ? AND item_id = ?", kind.Prefix(), id)
+	_, err := db.Db().ExecContext(ctx, "DELETE FROM artwork_queue WHERE item_kind = ? AND item_id = ?", kind.Prefix(), id)
 	Expect(err).ToNot(HaveOccurred())
 }
 
@@ -204,7 +211,7 @@ func queueCount(ctx context.Context, ds model.DataStore) int64 {
 // expireQueued ages a row past the retry budget, so the next drain settles it instead of retrying.
 func expireQueued(kind, id string) {
 	GinkgoHelper()
-	_, err := db.Db().Exec("UPDATE artwork_queue SET enqueued_at = ? WHERE item_kind = ? AND item_id = ?",
-		time.Now().Add(-(giveUpAfter + time.Hour)), kind, id)
+	_, err := sqlb.Expr("UPDATE artwork_queue SET enqueued_at = ? WHERE item_kind = ? AND item_id = ?",
+		time.Now().Add(-(giveUpAfter+time.Hour)), kind, id).Exec(GinkgoT().Context(), db.Db())
 	Expect(err).ToNot(HaveOccurred())
 }

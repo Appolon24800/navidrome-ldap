@@ -10,6 +10,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/navidrome/navidrome/conf"
@@ -21,6 +22,7 @@ import (
 	"github.com/navidrome/navidrome/model/id"
 	"github.com/navidrome/navidrome/model/request"
 	"github.com/navidrome/navidrome/persistence"
+	"github.com/navidrome/navidrome/persistence/persistencetest"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 	"github.com/sirupsen/logrus"
@@ -41,15 +43,15 @@ var _ = Describe("Auth", func() {
 
 		BeforeEach(func() {
 			ds = persistence.New(db.Db())
-			auth.Init(ds)
+			auth.Init(ctx, ds)
 		})
 
 		Describe("createAdmin", func() {
 			var createdAt time.Time
 			BeforeEach(func() {
-				req = httptest.NewRequest(http.MethodPost, "/createAdmin", strings.NewReader(`{"username":"johndoe", "password":"secret"}`))
+				req = httptest.NewRequestWithContext(ctx, http.MethodPost, "/createAdmin", strings.NewReader(`{"username":"johndoe", "password":"secret"}`))
 				resp = httptest.NewRecorder()
-				createdAt = time.Now()
+				createdAt = time.Now().Truncate(time.Millisecond) // as stored
 				createAdmin(ds)(resp, req)
 			})
 
@@ -84,7 +86,7 @@ var _ = Describe("Auth", func() {
 
 		Describe("createAdmin when a user already exists", func() {
 			It("responds 403", func() {
-				req = httptest.NewRequest(http.MethodPost, "/createAdmin", strings.NewReader(`{"username":"another", "password":"secret"}`))
+				req = httptest.NewRequestWithContext(ctx, http.MethodPost, "/createAdmin", strings.NewReader(`{"username":"another", "password":"secret"}`))
 				resp = httptest.NewRecorder()
 				Expect(ds.User().Put(ctx, &model.User{UserName: "johndoe", NewPassword: "secret"})).To(Succeed())
 
@@ -98,7 +100,7 @@ var _ = Describe("Auth", func() {
 		Describe("createAdmin when the user cannot be stored", func() {
 			It("responds 500 rather than falling through to login", func() {
 				failing := withUserErrors(ds, userErrors{put: errors.New("db is down")})
-				req = httptest.NewRequest(http.MethodPost, "/createAdmin", strings.NewReader(`{"username":"johndoe", "password":"secret"}`))
+				req = httptest.NewRequestWithContext(ctx, http.MethodPost, "/createAdmin", strings.NewReader(`{"username":"johndoe", "password":"secret"}`))
 				resp = httptest.NewRecorder()
 
 				createAdmin(failing)(resp, req)
@@ -120,7 +122,7 @@ var _ = Describe("Auth", func() {
 			BeforeEach(func() {
 				usr := ds.User()
 				Expect(usr.Put(ctx, &model.User{ID: "111", UserName: "janedoe", NewPassword: "abc123", Name: "Jane", IsAdmin: false})).To(Succeed())
-				req = httptest.NewRequest(http.MethodGet, "/index.html", nil)
+				req = httptest.NewRequestWithContext(ctx, http.MethodGet, "/index.html", nil)
 				req.Header.Add("Remote-User", "janedoe")
 				resp = httptest.NewRecorder()
 				conf.Update(func(c *conf.Options) {
@@ -131,7 +133,7 @@ var _ = Describe("Auth", func() {
 
 			It("sets auth data if IPv4 matches whitelist", func() {
 				req = req.WithContext(request.WithReverseProxyIp(req.Context(), trustedIpv4))
-				serveIndex(ds, fs, nil)(resp, req)
+				serveIndex(ds, fs, nil, nil)(resp, req)
 
 				config := extractAppConfig(resp.Body.String())
 				parsed := config["auth"].(map[string]any)
@@ -141,7 +143,7 @@ var _ = Describe("Auth", func() {
 
 			It("sets no auth data if IPv4 does not match whitelist", func() {
 				req = req.WithContext(request.WithReverseProxyIp(req.Context(), untrustedIpv4))
-				serveIndex(ds, fs, nil)(resp, req)
+				serveIndex(ds, fs, nil, nil)(resp, req)
 
 				config := extractAppConfig(resp.Body.String())
 				Expect(config["auth"]).To(BeNil())
@@ -149,7 +151,7 @@ var _ = Describe("Auth", func() {
 
 			It("sets auth data if IPv6 matches whitelist", func() {
 				req = req.WithContext(request.WithReverseProxyIp(req.Context(), trustedIpv6))
-				serveIndex(ds, fs, nil)(resp, req)
+				serveIndex(ds, fs, nil, nil)(resp, req)
 
 				config := extractAppConfig(resp.Body.String())
 				parsed := config["auth"].(map[string]any)
@@ -159,7 +161,7 @@ var _ = Describe("Auth", func() {
 
 			It("sets no auth data if IPv6 does not match whitelist", func() {
 				req = req.WithContext(request.WithReverseProxyIp(req.Context(), untrustedIpv6))
-				serveIndex(ds, fs, nil)(resp, req)
+				serveIndex(ds, fs, nil, nil)(resp, req)
 
 				config := extractAppConfig(resp.Body.String())
 				Expect(config["auth"]).To(BeNil())
@@ -170,7 +172,7 @@ var _ = Describe("Auth", func() {
 
 				req = req.WithContext(request.WithReverseProxyIp(req.Context(), trustedIpv4))
 				req.Header.Set("Remote-User", newUser)
-				serveIndex(ds, fs, nil)(resp, req)
+				serveIndex(ds, fs, nil, nil)(resp, req)
 
 				config := extractAppConfig(resp.Body.String())
 				parsed := config["auth"].(map[string]any)
@@ -180,7 +182,7 @@ var _ = Describe("Auth", func() {
 
 			It("sets auth data if user exists", func() {
 				req = req.WithContext(request.WithReverseProxyIp(req.Context(), trustedIpv4))
-				serveIndex(ds, fs, nil)(resp, req)
+				serveIndex(ds, fs, nil, nil)(resp, req)
 
 				config := extractAppConfig(resp.Body.String())
 				parsed := config["auth"].(map[string]any)
@@ -206,7 +208,7 @@ var _ = Describe("Auth", func() {
 				})
 
 				// No ReverseProxyIp in request context
-				serveIndex(ds, fs, nil)(resp, req)
+				serveIndex(ds, fs, nil, nil)(resp, req)
 
 				config := extractAppConfig(resp.Body.String())
 				Expect(config["auth"]).To(BeNil())
@@ -216,7 +218,7 @@ var _ = Describe("Auth", func() {
 				conf.Update(func(c *conf.Options) { c.Address = "unix:/tmp/navidrome-test" })
 
 				req = req.WithContext(request.WithReverseProxyIp(req.Context(), "@"))
-				serveIndex(ds, fs, nil)(resp, req)
+				serveIndex(ds, fs, nil, nil)(resp, req)
 
 				config := extractAppConfig(resp.Body.String())
 				Expect(config["auth"]).To(BeNil())
@@ -229,7 +231,7 @@ var _ = Describe("Auth", func() {
 				})
 
 				req = req.WithContext(request.WithReverseProxyIp(req.Context(), "@"))
-				serveIndex(ds, fs, nil)(resp, req)
+				serveIndex(ds, fs, nil, nil)(resp, req)
 
 				config := extractAppConfig(resp.Body.String())
 				parsed := config["auth"].(map[string]any)
@@ -240,7 +242,7 @@ var _ = Describe("Auth", func() {
 
 		Describe("login", func() {
 			BeforeEach(func() {
-				req = httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(`{"username":"janedoe", "password":"abc123"}`))
+				req = httptest.NewRequestWithContext(ctx, http.MethodPost, "/login", strings.NewReader(`{"username":"janedoe", "password":"abc123"}`))
 				resp = httptest.NewRecorder()
 			})
 
@@ -251,7 +253,7 @@ var _ = Describe("Auth", func() {
 
 			It("rejects a request body larger than the limit", func() {
 				body := `{"username":"janedoe", "password":"abc123", "padding":"` + strings.Repeat("x", MaxLoginBodySize) + `"}`
-				req = httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(body))
+				req = httptest.NewRequestWithContext(ctx, http.MethodPost, "/login", strings.NewReader(body))
 				LimitLoginBody(http.HandlerFunc(login(ds))).ServeHTTP(resp, req)
 				Expect(resp.Code).To(Equal(http.StatusUnprocessableEntity))
 			})
@@ -289,7 +291,7 @@ var _ = Describe("Auth", func() {
 				log.SetDefaultLogger(prevLogger)
 				log.SetLevel(prevLevel)
 			})
-			r = httptest.NewRequest(http.MethodGet, "/", nil)
+			r = httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
 		})
 
 		warnings := func() []*logrus.Entry {
@@ -322,40 +324,68 @@ var _ = Describe("Auth", func() {
 			Expect(warnings()).To(HaveLen(1))
 			Expect(warnings()[0].Message).To(Equal("IP is not whitelisted for external authentication"))
 		})
+
+		DescribeTable("accepts the user header only when no other site started the request",
+			func(secFetchSite, origin, expected string) {
+				r.Header.Set("Remote-User", "janedoe")
+				r.Header.Set("Sec-Fetch-Site", secFetchSite)
+				r.Header.Set("Origin", origin)
+				r = r.WithContext(request.WithReverseProxyIp(r.Context(), "192.168.0.42"))
+				Expect(UsernameFromExtAuthHeader(r)).To(Equal(expected))
+			},
+			Entry("non-browser client", "", "", "janedoe"),
+			Entry("same-origin request", "same-origin", "", "janedoe"),
+			Entry("address bar or bookmark", "none", "", "janedoe"),
+			Entry("cross-site request", "cross-site", "", ""),
+			Entry("same-site request", "same-site", "", ""),
+			Entry("cross-site request with a matching Origin", "cross-site", "http://example.com", ""),
+			Entry("plain-HTTP same-origin request", "", "http://example.com", "janedoe"),
+			Entry("plain-HTTP cross-site request", "", "http://evil.example.net", ""),
+			Entry("opaque origin", "", "null", ""),
+		)
 	})
 
-	Describe("tokenFromHeader", func() {
-		It("returns the token when the Authorization header is set correctly", func() {
-			req := httptest.NewRequest(http.MethodGet, "/", nil)
-			req.Header.Set(consts.UIAuthorizationHeader, "Bearer testtoken")
+	Describe("Authenticator with reverse-proxy authentication", func() {
+		var ds model.DataStore
 
-			token := tokenFromHeader(req)
-			Expect(token).To(Equal("testtoken"))
+		BeforeEach(func() {
+			conf.Update(func(c *conf.Options) { c.ExtAuth.TrustedSources = "192.168.0.0/16" })
+			ds = persistence.New(db.Db())
+			Expect(ds.User().Put(ctx, &model.User{ID: "u1", UserName: "johndoe", NewPassword: "pw"})).To(Succeed())
 		})
 
-		It("returns an empty string when the Authorization header is not set", func() {
-			req := httptest.NewRequest(http.MethodGet, "/", nil)
+		serve := func(secFetchSite string) int {
+			r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/api/user", nil)
+			r.Header.Set("Remote-User", "johndoe")
+			r.Header.Set("Sec-Fetch-Site", secFetchSite)
+			r = r.WithContext(request.WithReverseProxyIp(r.Context(), "192.168.0.42"))
+			w := httptest.NewRecorder()
+			Authenticator(ds)(http.HandlerFunc(
+				func(w http.ResponseWriter, _ *http.Request) { w.WriteHeader(http.StatusOK) },
+			)).ServeHTTP(w, r)
+			return w.Code
+		}
 
-			token := tokenFromHeader(req)
-			Expect(token).To(BeEmpty())
+		It("accepts the user header on a same-origin request", func() {
+			Expect(serve("same-origin")).To(Equal(http.StatusOK))
 		})
 
-		It("returns an empty string when the Authorization header is not a Bearer token", func() {
-			req := httptest.NewRequest(http.MethodGet, "/", nil)
-			req.Header.Set(consts.UIAuthorizationHeader, "Basic testtoken")
-
-			token := tokenFromHeader(req)
-			Expect(token).To(BeEmpty())
-		})
-
-		It("returns an empty string when the Bearer token is too short", func() {
-			req := httptest.NewRequest(http.MethodGet, "/", nil)
-			req.Header.Set(consts.UIAuthorizationHeader, "Bearer")
-
-			token := tokenFromHeader(req)
-			Expect(token).To(BeEmpty())
+		It("rejects a request that another site started", func() {
+			Expect(serve("cross-site")).To(Equal(http.StatusUnauthorized))
 		})
 	})
+
+	DescribeTable("tokenFromHeader",
+		func(header, expected string) {
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
+			req.Header.Set(consts.UIAuthorizationHeader, header)
+			Expect(tokenFromHeader(req)).To(Equal(expected))
+		},
+		Entry("Bearer token", "Bearer testtoken", "testtoken"),
+		Entry("header not set", "", ""),
+		Entry("not a Bearer token", "Basic testtoken", ""),
+		Entry("Bearer token too short", "Bearer", ""),
+	)
 
 	Describe("validateIPAgainstList", func() {
 		Context("when provided with empty inputs", func() {
@@ -407,7 +437,7 @@ var _ = Describe("Auth", func() {
 
 		BeforeEach(func() {
 			ds = persistence.New(db.Db())
-			req = httptest.NewRequest(http.MethodGet, "/", nil)
+			req = httptest.NewRequestWithContext(ctx, http.MethodGet, "/", nil)
 			req = req.WithContext(request.WithReverseProxyIp(req.Context(), trustedIP))
 			conf.Update(func(c *conf.Options) {
 				c.ExtAuth.TrustedSources = "192.168.0.0/16"
@@ -449,6 +479,63 @@ var _ = Describe("Auth", func() {
 			u, err := ds.User().FindByUsername(ctx, "seconduser")
 			Expect(err).ToNot(HaveOccurred())
 			Expect(u.IsAdmin).To(BeFalse())
+		})
+
+		It("makes only one of two concurrent first logins an admin", func() {
+			slow := persistencetest.Stub(ds, persistencetest.Repos{User: func(r model.UserRepository) model.UserRepository {
+				return slowCountUsers{r}
+			}})
+			var wg sync.WaitGroup
+			for _, name := range []string{"racer-a", "racer-b"} {
+				wg.Go(func() {
+					defer GinkgoRecover()
+					r := req.Clone(req.Context())
+					r.Header.Set("Remote-User", name)
+					Expect(handleLoginFromHeaders(slow, r)).ToNot(BeNil())
+				})
+			}
+			wg.Wait()
+
+			users, err := ds.User().GetAll(ctx)
+			Expect(err).ToNot(HaveOccurred())
+			Expect(users).To(HaveLen(2))
+			Expect(users).To(ContainElement(HaveField("IsAdmin", BeTrue())))
+			Expect(users).To(ContainElement(HaveField("IsAdmin", BeFalse())))
+		})
+
+		It("creates no user when counting users fails", func() {
+			Expect(ds.User().Put(ctx, &model.User{UserName: "admin", NewPassword: "pw", IsAdmin: true})).To(Succeed())
+			req.Header.Set("Remote-User", "newbie")
+
+			failing := withUserErrors(ds, userErrors{countAll: errors.New("db is down")})
+			Expect(handleLoginFromHeaders(failing, req)).To(BeNil())
+
+			_, err := ds.User().FindByUsername(ctx, "newbie")
+			Expect(err).To(MatchError(model.ErrNotFound))
+		})
+
+		It("logs in when a link on another site opened the page", func() {
+			req.Header.Set("Remote-User", "firstuser")
+			req.Header.Set("Sec-Fetch-Site", "cross-site")
+			Expect(handleLoginFromHeaders(ds, req)).ToNot(BeNil())
+		})
+
+		When("AutoCreateUsers is off", func() {
+			BeforeEach(func() {
+				conf.Update(func(c *conf.Options) { c.AutoCreateUsers = false })
+			})
+
+			It("refuses an unknown user, even the first one", func() {
+				req.Header.Set("Remote-User", "newbie")
+				Expect(handleLoginFromHeaders(ds, req)).To(BeNil())
+				Expect(ds.User().CountAll(ctx)).To(BeZero())
+			})
+
+			It("still logs in an existing user", func() {
+				Expect(ds.User().Put(ctx, &model.User{UserName: "jane", NewPassword: "pw"})).To(Succeed())
+				req.Header.Set("Remote-User", "jane")
+				Expect(handleLoginFromHeaders(ds, req)).To(HaveKeyWithValue("username", "jane"))
+			})
 		})
 	})
 
@@ -587,7 +674,7 @@ var _ = Describe("Auth", func() {
 
 		BeforeEach(func() {
 			ds = persistence.New(db.Db())
-			auth.Init(ds)
+			auth.Init(ctx, ds)
 			// App-password login must not depend on the directory; keep it
 			// disabled so the happy path never tries a real LDAP bind.
 			conf.Update(func(c *conf.Options) { c.LDAP.Host = "" })
@@ -597,7 +684,7 @@ var _ = Describe("Auth", func() {
 			_ = ds.User().Put(ctx, &model.User{ID: "ldap-1", UserName: "ldapper", Name: "Ldapper", AuthType: model.AuthTypeLDAP})
 			_ = ds.AppPassword().Put(ctx, &model.AppPassword{UserID: "ldap-1", Name: "Feishin", NewPassword: "app-secret"})
 
-			req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(`{"username":"ldapper","password":"app-secret"}`))
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/login", strings.NewReader(`{"username":"ldapper","password":"app-secret"}`))
 			resp := httptest.NewRecorder()
 			login(ds)(resp, req)
 
@@ -627,7 +714,7 @@ var _ = Describe("Auth", func() {
 			_ = ds.User().Put(ctx, &model.User{ID: "ldap-1", UserName: "ldapper", Name: "Ldapper", AuthType: model.AuthTypeLDAP})
 			_ = ds.AppPassword().Put(ctx, &model.AppPassword{UserID: "ldap-1", Name: "Feishin", NewPassword: "app-secret"})
 
-			req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(`{"username":"ldapper","password":"wrong"}`))
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/login", strings.NewReader(`{"username":"ldapper","password":"wrong"}`))
 			resp := httptest.NewRecorder()
 			login(ds)(resp, req)
 
@@ -640,13 +727,13 @@ var _ = Describe("Auth", func() {
 			_ = ds.AppPassword().Put(ctx, &model.AppPassword{UserID: "local-1", Name: "Feishin", NewPassword: "app-secret"})
 
 			// The main password still works.
-			req := httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(`{"username":"localer","password":"real-pass"}`))
+			req := httptest.NewRequestWithContext(ctx, http.MethodPost, "/login", strings.NewReader(`{"username":"localer","password":"real-pass"}`))
 			resp := httptest.NewRecorder()
 			login(ds)(resp, req)
 			Expect(resp.Code).To(Equal(http.StatusOK))
 
 			// The app password must NOT grant web/JWT access to a local user.
-			req = httptest.NewRequest(http.MethodPost, "/login", strings.NewReader(`{"username":"localer","password":"app-secret"}`))
+			req = httptest.NewRequestWithContext(ctx, http.MethodPost, "/login", strings.NewReader(`{"username":"localer","password":"app-secret"}`))
 			resp = httptest.NewRecorder()
 			login(ds)(resp, req)
 			Expect(resp.Code).To(Equal(http.StatusUnauthorized))
@@ -658,7 +745,7 @@ var _ = Describe("Auth", func() {
 
 		BeforeEach(func() {
 			ds = persistence.New(db.Db())
-			auth.Init(ds)
+			auth.Init(ctx, ds)
 		})
 
 		// chain wires JWTVerifier → AppPasswordVerifier → final handler, mirroring
@@ -673,7 +760,7 @@ var _ = Describe("Auth", func() {
 				called = true
 				w.WriteHeader(http.StatusOK)
 			}))
-			req := httptest.NewRequest(http.MethodGet, "/api/song", nil)
+			req := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/song", nil)
 			if token != "" {
 				req.Header.Set(consts.UIAuthorizationHeader, "Bearer "+token)
 			}
@@ -744,21 +831,21 @@ var _ = Describe("Auth", func() {
 
 		setTokenEpoch := func(epoch int) {
 			GinkgoHelper()
-			_, err := db.Db().Exec("UPDATE user SET token_epoch = ? WHERE id = ?", epoch, usr.ID)
+			_, err := db.Db().ExecContext(ctx, "UPDATE user SET token_epoch = ? WHERE id = ?", epoch, usr.ID)
 			Expect(err).ToNot(HaveOccurred())
 		}
 
 		BeforeEach(func() {
 			conf.Update(func(c *conf.Options) { c.SessionTimeout = time.Hour })
 			ds = persistence.New(db.Db())
-			auth.Init(ds)
+			auth.Init(ctx, ds)
 			usr = &model.User{ID: "u1", UserName: "johndoe", NewPassword: "pw", TokenEpoch: 2}
 			Expect(ds.User().Put(ctx, usr)).To(Succeed())
 			setTokenEpoch(usr.TokenEpoch)
 		})
 
 		serve := func(token string) *httptest.ResponseRecorder {
-			r := httptest.NewRequest(http.MethodGet, "/api/song", nil)
+			r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/song", nil)
 			r.Header.Set(consts.UIAuthorizationHeader, "Bearer "+token)
 			w := httptest.NewRecorder()
 			handler := JWTVerifier(Authenticator(ds)(http.HandlerFunc(
@@ -806,7 +893,7 @@ var _ = Describe("Auth", func() {
 		BeforeEach(func() {
 			// TouchClaims reads this; left at zero every refreshed token is born expired.
 			conf.Update(func(c *conf.Options) { c.SessionTimeout = time.Hour })
-			auth.Init(persistence.New(db.Db()))
+			auth.Init(ctx, persistence.New(db.Db()))
 		})
 
 		serveWith := func(handler http.HandlerFunc) *httptest.ResponseRecorder {
@@ -814,7 +901,7 @@ var _ = Describe("Auth", func() {
 			tokenStr, err := auth.CreateToken(&usr)
 			Expect(err).ToNot(HaveOccurred())
 
-			r := httptest.NewRequest(http.MethodGet, "/api/song", nil)
+			r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/song", nil)
 			r.Header.Set(consts.UIAuthorizationHeader, "Bearer "+tokenStr)
 			w := httptest.NewRecorder()
 			JWTVerifier(JWTRefresher(handler)).ServeHTTP(w, r)
@@ -876,3 +963,12 @@ var _ = Describe("Auth", func() {
 		})
 	})
 })
+
+type slowCountUsers struct{ model.UserRepository }
+
+// CountAll holds its transaction open after counting, so an unlocked count would interleave with the other racer.
+func (u slowCountUsers) CountAll(ctx context.Context, opts ...model.QueryOptions) (int64, error) {
+	n, err := u.UserRepository.CountAll(ctx, opts...)
+	time.Sleep(50 * time.Millisecond)
+	return n, err
+}

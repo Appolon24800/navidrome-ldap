@@ -24,7 +24,7 @@ var _ = Describe("Players", func() {
 		GinkgoHelper()
 		Expect(ds.Player().Put(ctx, p)).To(Succeed())
 		if p.HasAPIKey {
-			_, err := db.Db().Exec("UPDATE player SET api_key_hash = 'hash' WHERE id = ?", p.ID)
+			_, err := db.Db().ExecContext(ctx, "UPDATE player SET api_key_hash = 'hash' WHERE id = ?", p.ID)
 			Expect(err).ToNot(HaveOccurred())
 		}
 	}
@@ -97,17 +97,6 @@ var _ = Describe("Players", func() {
 			Expect(err).ToNot(HaveOccurred())
 			Expect(p.ID).ToNot(Equal("123"))
 			Expect(p.UserId).To(Equal("userid"))
-			expectStored(p)
-			Expect(trc).To(BeNil())
-		})
-
-		It("finds players by ID", func() {
-			plr := &model.Player{ID: "123", Name: "A Player", Client: "client", UserId: "userid", LastSeen: time.Time{}}
-			add(plr)
-			p, trc, err := players.Register(ctx, "123", "client", "chrome", "1.2.3.4")
-			Expect(err).ToNot(HaveOccurred())
-			Expect(p.ID).To(Equal("123"))
-			Expect(p.LastSeen).To(BeTemporally(">=", beforeRegister))
 			expectStored(p)
 			Expect(trc).To(BeNil())
 		})

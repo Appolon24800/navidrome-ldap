@@ -51,6 +51,7 @@ type Options struct {
 	TLSKey                          string
 	UILoginBackgroundURL            string
 	UIWelcomeMessage                string
+	HidePasswordLogin               bool
 	MaxSidebarPlaylists             int
 	EnableTranscodingConfig         bool
 	EnableDownloads                 bool
@@ -91,6 +92,8 @@ type Options struct {
 	EnableFavourites                bool
 	EnableStarRating                bool
 	EnableUserEditing               bool
+	AutoCreateUsers                 bool // Whether external logins (plugins, ExtAuth) create unknown users
+	EnableReportRealPaths           bool
 	EnableArtworkUpload             bool
 	MaxImageUploadSize              string
 	MaxImageSize                    string
@@ -209,6 +212,7 @@ type TagConf struct {
 	MaxLength int      `yaml:"maxLength" json:",omitempty"`
 	Split     []string `yaml:"split" json:",omitempty"`
 	Album     bool     `yaml:"album" json:",omitempty"`
+	Browsable *bool    `yaml:"browsable" json:",omitempty"`
 }
 
 type lastfmOptions struct {
@@ -537,7 +541,7 @@ func Load(noConfigDump bool) {
 }
 
 // deprecatedOptions still work, but will be removed in a future release. An empty
-// replacement means the option is now ignored.
+// replacement means that no other option takes its value.
 var deprecatedOptions = []struct{ name, replacement string }{
 	{"Scanner.GenreSeparators", ""},
 	{"Scanner.GroupAlbumReleases", ""},
@@ -833,12 +837,97 @@ func (s *Options) disableExternalServices() {
 
 func (s *Options) validatePlaylistsPath() error {
 	for path := range strings.SplitSeq(s.PlaylistsPath, string(filepath.ListSeparator)) {
-		_, err := doublestar.Match(path, "")
+		_, err := doublestar.Match(NormalizePlaylistsPattern(path), "")
 		if err != nil {
 			return fmt.Errorf("invalid PlaylistsPath %q: %w", path, err)
 		}
 	}
 	return nil
+}
+
+// NormalizePlaylistsPattern converts one PlaylistsPath pattern to the form doublestar expects:
+// '/' as the only separator, '\' only as an escape, and no trailing separator.
+func NormalizePlaylistsPattern(pattern string) string {
+	if currentGOOS() == "windows" {
+		pattern = windowsSeparatorsToSlash(pattern)
+	}
+	if trimmed := strings.TrimRight(pattern, "/"); trimmed != "" {
+		return trimmed
+	}
+	return pattern
+}
+
+// windowsSeparatorsToSlash replaces each run of '\' separators with one '/'. Escapes stay, because
+// Windows names can contain brackets and braces.
+func windowsSeparatorsToSlash(pattern string) string {
+	var b strings.Builder
+	b.Grow(len(pattern))
+	inClass := false
+	for i := 0; i < len(pattern); i++ {
+		c := pattern[i]
+		if inClass {
+			b.WriteByte(c)
+			switch c {
+			case '\\':
+				if i+1 < len(pattern) {
+					b.WriteByte(pattern[i+1])
+					i++
+				}
+			case ']':
+				inClass = false
+			}
+			continue
+		}
+		if c != '\\' {
+			if c == '[' {
+				inClass = true
+			}
+			b.WriteByte(c)
+			continue
+		}
+		if i+1 < len(pattern) && isPlaylistsPatternEscape(pattern, i+1) {
+			b.WriteByte(c)
+			b.WriteByte(pattern[i+1])
+			i++
+			continue
+		}
+		if !strings.HasSuffix(b.String(), "/") {
+			b.WriteByte('/')
+		}
+	}
+	return b.String()
+}
+
+// isPlaylistsPatternEscape reports whether the backslash before pattern[next] is an escape. Before
+// '[' or '{' it is a separator if the closing one is not escaped, as in `Playlists\[0-9]*`.
+func isPlaylistsPatternEscape(pattern string, next int) bool {
+	var closer byte
+	switch pattern[next] {
+	case ']', '}':
+		return true
+	case '[':
+		// A separator is useless at the start or right after '/', so there it can only be an escape.
+		if next == 1 || pattern[next-2] == '/' {
+			return true
+		}
+		closer = ']'
+	case '{':
+		closer = '}'
+	default:
+		return false
+	}
+	for j := next + 1; j < len(pattern); j++ {
+		switch pattern[j] {
+		case '\\':
+			if j+1 < len(pattern) && pattern[j+1] == closer {
+				return true
+			}
+			j++
+		case closer:
+			return false
+		}
+	}
+	return true
 }
 
 // parseLanguages parses a comma-separated language string into a slice.
@@ -1005,6 +1094,7 @@ func setViperDefaults() {
 	viper.SetDefault("tlskey", "")
 	viper.SetDefault("uiloginbackgroundurl", consts.DefaultUILoginBackgroundURL)
 	viper.SetDefault("uiwelcomemessage", "")
+	viper.SetDefault("hidepasswordlogin", false)
 	viper.SetDefault("maxsidebarplaylists", consts.DefaultMaxSidebarPlaylists)
 	viper.SetDefault("enabletranscodingconfig", false)
 	viper.SetDefault("transcodingcachesize", "100MB")
@@ -1045,6 +1135,8 @@ func setViperDefaults() {
 	viper.SetDefault("enablefavourites", true)
 	viper.SetDefault("enablestarrating", true)
 	viper.SetDefault("enableuserediting", true)
+	viper.SetDefault("autocreateusers", true)
+	viper.SetDefault("enablereportrealpaths", true)
 	viper.SetDefault("defaulttheme", "Dark")
 	viper.SetDefault("defaultlanguage", "")
 	viper.SetDefault("defaultuivolume", consts.DefaultUIVolume)
@@ -1102,7 +1194,7 @@ func setViperDefaults() {
 	viper.SetDefault("transcoding.maxconcurrent", 0)
 	viper.SetDefault("transcoding.maxconcurrentperuser", 0)
 	viper.SetDefault("transcoding.enablecancellation", false)
-	viper.SetDefault("agents", "deezer,lastfm,listenbrainz")
+	viper.SetDefault("agents", "deezer,listenbrainz")
 	viper.SetDefault("lastfm.enabled", true)
 	viper.SetDefault("lastfm.language", consts.DefaultInfoLanguage)
 	viper.SetDefault("lastfm.apikey", "")

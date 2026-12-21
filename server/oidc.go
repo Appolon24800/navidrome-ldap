@@ -226,7 +226,7 @@ func (o *oidcLogin) callback(w http.ResponseWriter, r *http.Request) {
 		return
 	}
 	rawIDToken, _ := token.Extra("id_token").(string)
-	idToken, err := p.Verifier(&oidc.Config{ClientID: cfg.ClientID}).Verify(ctx, rawIDToken)
+	idToken, err := p.Verifier(&oidc.Config{ClientID: cfg.ClientID}).Verify(ctx, rawIDToken) //nolint:ctxvariant // VerifierContext would fetch the provider keys on every login
 	if err != nil || idToken.Subject == "" || subtle.ConstantTimeCompare([]byte(idToken.Nonce), []byte(tx.nonce)) != 1 {
 		o.fail(w, r)
 		return
@@ -293,7 +293,7 @@ func (o *oidcLogin) session(w http.ResponseWriter, r *http.Request) {
 	if err := o.ds.User().UpdateLastLoginAt(r.Context(), user.ID); err != nil {
 		log.Warn(r, "Could not update OIDC last login time")
 	}
-	payload := buildAuthPayload(user, "")
+	payload := buildAuthPayload(user)
 	picture, err := o.ds.Property().DefaultGet(r.Context(), oidcUserKey("picture", o.issuer, user.ID), "")
 	if err != nil {
 		log.Warn(r, "Could not read the OIDC profile picture")

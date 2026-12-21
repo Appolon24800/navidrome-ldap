@@ -23,8 +23,8 @@ var _ = Describe("Manager.LoadPlugins", func() {
 		ctx = GinkgoT().Context()
 	})
 
-	// newManager builds a manager over rows the caller can corrupt, with no Subsonic router: a CLI
-	// has none, and Start would log.Fatal on that.
+	// newManager builds a manager over rows the caller can corrupt, with no Subsonic router: the
+	// artwork CLI has none, and Start would log.Fatal on that.
 	newManager := func(rows model.Plugins) *Manager {
 		var err error
 		tmpDir, err = os.MkdirTemp("", "plugins-readonly-*")
@@ -51,7 +51,7 @@ var _ = Describe("Manager.LoadPlugins", func() {
 			ds:      ds,
 			metrics: noopMetricsRecorder{},
 		}
-		DeferCleanup(func() { _ = m.Stop() })
+		DeferCleanup(func() { _ = m.Stop(ctx) })
 		return m
 	}
 

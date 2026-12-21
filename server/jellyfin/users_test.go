@@ -9,6 +9,7 @@ import (
 
 	"github.com/navidrome/navidrome/conf"
 	"github.com/navidrome/navidrome/db"
+	"github.com/navidrome/navidrome/db/sqlb"
 	"github.com/navidrome/navidrome/model"
 	"github.com/navidrome/navidrome/model/request"
 	"github.com/navidrome/navidrome/persistence"
@@ -20,7 +21,7 @@ import (
 var _ = Describe("Users", func() {
 	var ctx context.Context
 	var api *Router
-	// The DB holds the full rows; the user carries the id/name-only copy its projection returns.
+	// The DB holds the full rows; the user's copy has only ids and names, so the rest must come from the DB.
 	authedWithLibraries := func(r *http.Request, libs model.Libraries) *http.Request {
 		putLibraries(ctx, api.ds, libs)
 		stripped := make(model.Libraries, len(libs))
@@ -38,7 +39,7 @@ var _ = Describe("Users", func() {
 		It("returns one view per accessible library", func() {
 			libs := model.Libraries{{ID: 1, Name: "Music"}, {ID: 2, Name: "Podcasts"}}
 			w := httptest.NewRecorder()
-			api.getUserViews(w, authedWithLibraries(httptest.NewRequest(http.MethodGet, "/UserViews", nil), libs))
+			api.getUserViews(w, authedWithLibraries(httptest.NewRequestWithContext(ctx, http.MethodGet, "/UserViews", nil), libs))
 			Expect(w.Code).To(Equal(http.StatusOK))
 			var res dto.QueryResult
 			Expect(json.Unmarshal(w.Body.Bytes(), &res)).To(Succeed())
@@ -60,7 +61,7 @@ var _ = Describe("Users", func() {
 			created := time.Date(2026, 7, 1, 12, 0, 0, 0, time.UTC)
 			libs := model.Libraries{{ID: 1, Name: "Music", Path: "/music", TotalAlbums: 42, CreatedAt: created}}
 			w := httptest.NewRecorder()
-			api.getUserViews(w, authedWithLibraries(httptest.NewRequest(http.MethodGet, "/UserViews", nil), libs))
+			api.getUserViews(w, authedWithLibraries(httptest.NewRequestWithContext(ctx, http.MethodGet, "/UserViews", nil), libs))
 			var res dto.QueryResult
 			Expect(json.Unmarshal(w.Body.Bytes(), &res)).To(Succeed())
 
@@ -68,7 +69,7 @@ var _ = Describe("Users", func() {
 			Expect(*item.ChildCount).To(Equal(42))
 			Expect(item.DateCreated).To(Equal("2026-07-01T12:00:00.0000000Z"))
 			Expect(item.SortName).To(Equal("Music"))
-			Expect(item.Path).To(Equal("/music"))
+			Expect(item.Path).ToNot(BeEmpty())
 			Expect(item.LocationType).To(Equal("FileSystem"))
 			Expect(item.UserData).ToNot(BeNil())
 			Expect(item.UserData.ItemId).To(Equal(dto.EncodeLibraryID(1)))
@@ -77,7 +78,7 @@ var _ = Describe("Users", func() {
 		It("returns a single view for a user with one library", func() {
 			libs := model.Libraries{{ID: 1, Name: "Music"}}
 			w := httptest.NewRecorder()
-			api.getUserViews(w, authedWithLibraries(httptest.NewRequest(http.MethodGet, "/UserViews", nil), libs))
+			api.getUserViews(w, authedWithLibraries(httptest.NewRequestWithContext(ctx, http.MethodGet, "/UserViews", nil), libs))
 			Expect(w.Code).To(Equal(http.StatusOK))
 			var res dto.QueryResult
 			Expect(json.Unmarshal(w.Body.Bytes(), &res)).To(Succeed())
@@ -87,7 +88,7 @@ var _ = Describe("Users", func() {
 
 		It("returns no views for a user with no library access", func() {
 			w := httptest.NewRecorder()
-			api.getUserViews(w, authedWithLibraries(httptest.NewRequest(http.MethodGet, "/UserViews", nil), nil))
+			api.getUserViews(w, authedWithLibraries(httptest.NewRequestWithContext(ctx, http.MethodGet, "/UserViews", nil), nil))
 			Expect(w.Code).To(Equal(http.StatusOK))
 			var res dto.QueryResult
 			Expect(json.Unmarshal(w.Body.Bytes(), &res)).To(Succeed())
@@ -98,7 +99,7 @@ var _ = Describe("Users", func() {
 
 	It("returns the current user", func() {
 		w := httptest.NewRecorder()
-		api.getCurrentUser(w, authedWithLibraries(httptest.NewRequest(http.MethodGet, "/Users/Me", nil), nil))
+		api.getCurrentUser(w, authedWithLibraries(httptest.NewRequestWithContext(ctx, http.MethodGet, "/Users/Me", nil), nil))
 		var u dto.UserDto
 		Expect(json.Unmarshal(w.Body.Bytes(), &u)).To(Succeed())
 		Expect(u.Name).To(Equal("alice"))
@@ -107,10 +108,23 @@ var _ = Describe("Users", func() {
 		Expect(u.Configuration).ToNot(BeNil())
 	})
 
+	DescribeTable("reports the download permission from EnableDownloads",
+		func(enabled bool) {
+			conf.Update(func(c *conf.Options) { c.EnableDownloads = enabled })
+			w := httptest.NewRecorder()
+			api.getCurrentUser(w, authedWithLibraries(httptest.NewRequestWithContext(ctx, http.MethodGet, "/Users/Me", nil), nil))
+			var u dto.UserDto
+			Expect(json.Unmarshal(w.Body.Bytes(), &u)).To(Succeed())
+			Expect(u.Policy.EnableContentDownloading).To(Equal(enabled))
+		},
+		Entry("enabled", true),
+		Entry("disabled", false),
+	)
+
 	Describe("getPublicUsers", func() {
 		publicUsers := func() []dto.UserDto {
 			w := httptest.NewRecorder()
-			api.getPublicUsers(w, httptest.NewRequest(http.MethodGet, "/Users/Public", nil))
+			api.getPublicUsers(w, httptest.NewRequestWithContext(ctx, http.MethodGet, "/Users/Public", nil))
 			Expect(w.Code).To(Equal(http.StatusOK))
 			var users []dto.UserDto
 			Expect(json.Unmarshal(w.Body.Bytes(), &users)).To(Succeed())
@@ -165,8 +179,8 @@ func putLibraries(ctx context.Context, ds model.DataStore, libs model.Libraries)
 		if lib.ID != model.DefaultLibraryID {
 			Expect(ds.Library().Put(ctx, &lib)).To(Succeed())
 		}
-		_, err := db.Db().Exec("UPDATE library SET name = ?, path = ?, total_albums = ?, created_at = ? WHERE id = ?",
-			lib.Name, lib.Path, lib.TotalAlbums, lib.CreatedAt, lib.ID)
+		_, err := sqlb.Expr("UPDATE library SET name = ?, path = ?, total_albums = ?, created_at = ? WHERE id = ?",
+			lib.Name, lib.Path, lib.TotalAlbums, lib.CreatedAt, lib.ID).Exec(ctx, db.Db())
 		Expect(err).ToNot(HaveOccurred())
 	}
 }

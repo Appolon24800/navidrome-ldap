@@ -137,7 +137,7 @@ func setupOIDC(t *testing.T) (*oidcLogin, *oidcTestProvider, *model.User) {
 	t.Cleanup(conf.SnapshotConfig())
 	p := newOIDCTestProvider(t)
 	ds := persistence.New(db.Db())
-	auth.Init(ds)
+	auth.Init(t.Context(), ds)
 	configureOIDCTest(p)
 	user := &model.User{ID: "existing-user", UserName: "alice", Name: "Existing Name", IsAdmin: true, NewPassword: "local-password"}
 	if err := ds.User().Put(t.Context(), user); err != nil {
@@ -163,7 +163,7 @@ func configureOIDCTest(p *oidcTestProvider) {
 func startOIDC(t testing.TB, o *oidcLogin, p *oidcTestProvider) (*http.Cookie, string) {
 	t.Helper()
 	w := httptest.NewRecorder()
-	o.start(w, httptest.NewRequest(http.MethodGet, "/music/auth/oidc/login", nil))
+	o.start(w, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/music/auth/oidc/login", nil))
 	if w.Code != http.StatusFound {
 		t.Fatalf("start: %d %s", w.Code, w.Body.String())
 	}
@@ -180,8 +180,8 @@ func startOIDC(t testing.TB, o *oidcLogin, p *oidcTestProvider) (*http.Cookie, s
 	return cookie, q.Get("state")
 }
 
-func callbackOIDC(o *oidcLogin, cookie *http.Cookie, state string) *httptest.ResponseRecorder {
-	r := httptest.NewRequest(http.MethodGet, "/music/auth/oidc/callback?code=valid-code&state="+url.QueryEscape(state), nil)
+func callbackOIDC(ctx context.Context, o *oidcLogin, cookie *http.Cookie, state string) *httptest.ResponseRecorder {
+	r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/music/auth/oidc/callback?code=valid-code&state="+url.QueryEscape(state), nil)
 	if cookie != nil {
 		r.AddCookie(cookie)
 	}
@@ -190,8 +190,8 @@ func callbackOIDC(o *oidcLogin, cookie *http.Cookie, state string) *httptest.Res
 	return w
 }
 
-func sessionOIDC(o *oidcLogin, cookie *http.Cookie, origin string) *httptest.ResponseRecorder {
-	r := httptest.NewRequest(http.MethodPost, "/music/auth/oidc/session", strings.NewReader("{}"))
+func sessionOIDC(ctx context.Context, o *oidcLogin, cookie *http.Cookie, origin string) *httptest.ResponseRecorder {
+	r := httptest.NewRequestWithContext(ctx, http.MethodPost, "/music/auth/oidc/session", strings.NewReader("{}"))
 	r.AddCookie(cookie)
 	r.Header.Set("Content-Type", "application/json")
 	r.Header.Set("Origin", origin)
@@ -203,18 +203,18 @@ func sessionOIDC(o *oidcLogin, cookie *http.Cookie, origin string) *httptest.Res
 func TestOIDCLogin(t *testing.T) {
 	o, p, user := setupOIDC(t)
 	cookie, state := startOIDC(t, o, p)
-	w := callbackOIDC(o, cookie, state)
+	w := callbackOIDC(t.Context(), o, cookie, state)
 	if w.Header().Get("Location") != "/music/app/#/login?oidc=complete" || strings.Contains(w.Header().Get("Location"), "token") {
 		t.Fatalf("callback: %d %s", w.Code, w.Header().Get("Location"))
 	}
-	if retry := callbackOIDC(o, cookie, state); !strings.HasSuffix(retry.Header().Get("Location"), "oidc=failed") || p.exchanges != 1 {
+	if retry := callbackOIDC(t.Context(), o, cookie, state); !strings.HasSuffix(retry.Header().Get("Location"), "oidc=failed") || p.exchanges != 1 {
 		t.Fatal("authorization transaction was replayable")
 	}
 	handoff := w.Result().Cookies()[0]
-	if bad := sessionOIDC(o, handoff, "https://evil.example"); bad.Code != http.StatusForbidden {
+	if bad := sessionOIDC(t.Context(), o, handoff, "https://evil.example"); bad.Code != http.StatusForbidden {
 		t.Fatal("cross-origin handoff accepted")
 	}
-	session := sessionOIDC(o, handoff, "https://music.example")
+	session := sessionOIDC(t.Context(), o, handoff, "https://music.example")
 	if session.Code != http.StatusOK {
 		t.Fatalf("session: %d %s", session.Code, session.Body.String())
 	}
@@ -234,7 +234,7 @@ func TestOIDCLogin(t *testing.T) {
 	if _, err := auth.Validate(p.lastIDToken); err == nil {
 		t.Fatal("identity-provider token was accepted as a Navidrome session")
 	}
-	if replay := sessionOIDC(o, handoff, "https://music.example"); replay.Code != http.StatusUnauthorized {
+	if replay := sessionOIDC(t.Context(), o, handoff, "https://music.example"); replay.Code != http.StatusUnauthorized {
 		t.Fatal("handoff replay accepted")
 	}
 }
@@ -278,7 +278,7 @@ func TestOIDCRejectsInvalidLogin(t *testing.T) {
 					return unavailableUserRepo{r}
 				}})
 			}
-			w := callbackOIDC(o, cookie, state)
+			w := callbackOIDC(t.Context(), o, cookie, state)
 			if w.Header().Get("Location") != "/music/app/#/login?oidc=failed" {
 				t.Fatalf("invalid identity accepted: %s", w.Header().Get("Location"))
 			}
@@ -289,12 +289,12 @@ func TestOIDCRejectsInvalidLogin(t *testing.T) {
 func TestOIDCHandoffRejectsCredentialChange(t *testing.T) {
 	o, p, user := setupOIDC(t)
 	cookie, state := startOIDC(t, o, p)
-	w := callbackOIDC(o, cookie, state)
+	w := callbackOIDC(t.Context(), o, cookie, state)
 	// Changing the stored credential epoch revokes every session minted before the change.
-	if _, err := db.Db().Exec("UPDATE user SET token_epoch = token_epoch + 1 WHERE id = ?", user.ID); err != nil {
+	if _, err := db.Db().ExecContext(t.Context(), "UPDATE user SET token_epoch = token_epoch + 1 WHERE id = ?", user.ID); err != nil {
 		t.Fatal(err)
 	}
-	if got := sessionOIDC(o, w.Result().Cookies()[0], "https://music.example"); got.Code != http.StatusUnauthorized {
+	if got := sessionOIDC(t.Context(), o, w.Result().Cookies()[0], "https://music.example"); got.Code != http.StatusUnauthorized {
 		t.Fatal("session accepted after credentials were changed")
 	}
 }
@@ -303,7 +303,7 @@ func TestOIDCAutomaticallyCreatesUsers(t *testing.T) {
 	o, p, _ := setupOIDC(t)
 	p.username = "new-listener"
 	cookie, state := startOIDC(t, o, p)
-	w := callbackOIDC(o, cookie, state)
+	w := callbackOIDC(t.Context(), o, cookie, state)
 	if !strings.HasSuffix(w.Header().Get("Location"), "oidc=complete") {
 		t.Fatalf("automatic provisioning failed: %s", w.Header().Get("Location"))
 	}
@@ -317,7 +317,7 @@ func TestOIDCAutomaticallyCreatesUsers(t *testing.T) {
 	if !strings.HasPrefix(user.Password, consts.PasswordAutogenPrefix) {
 		t.Fatal("new account did not receive an independent generated credential")
 	}
-	session := sessionOIDC(o, w.Result().Cookies()[0], "https://music.example")
+	session := sessionOIDC(t.Context(), o, w.Result().Cookies()[0], "https://music.example")
 	var payload map[string]any
 	_ = json.Unmarshal(session.Body.Bytes(), &payload)
 	if session.Code != http.StatusOK || payload["username"] != "new-listener" || payload["isAdmin"] != false {
@@ -368,7 +368,7 @@ func TestOIDCDeletedAccountsDoNotInheritReplacementPrivileges(t *testing.T) {
 		t.Fatal(err)
 	}
 	// The original account is deleted and a new account takes over its username.
-	if _, err := db.Db().Exec("DELETE FROM user WHERE id = ?", existing.ID); err != nil {
+	if _, err := db.Db().ExecContext(t.Context(), "DELETE FROM user WHERE id = ?", existing.ID); err != nil {
 		t.Fatal(err)
 	}
 	replacement := &model.User{ID: "replacement-user", UserName: existing.UserName, Name: existing.Name, IsAdmin: true, NewPassword: "local-password"}
@@ -389,7 +389,7 @@ func TestOIDCRateLimitDoesNotStrandAcceptedFlow(t *testing.T) {
 	router := chi.NewRouter()
 	o.mount(router)
 	start := httptest.NewRecorder()
-	router.ServeHTTP(start, httptest.NewRequest(http.MethodGet, "/oidc/login", nil))
+	router.ServeHTTP(start, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/oidc/login", nil))
 	if start.Code != http.StatusFound {
 		t.Fatalf("start: %d", start.Code)
 	}
@@ -397,19 +397,19 @@ func TestOIDCRateLimitDoesNotStrandAcceptedFlow(t *testing.T) {
 	q := u.Query()
 	p.nonce, p.challenge, p.redirect = q.Get("nonce"), q.Get("code_challenge"), q.Get("redirect_uri")
 	retry := httptest.NewRecorder()
-	router.ServeHTTP(retry, httptest.NewRequest(http.MethodGet, "/oidc/login", nil))
+	router.ServeHTTP(retry, httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/oidc/login", nil))
 	if retry.Code != http.StatusTooManyRequests {
 		t.Fatal("authorization attempts were not rate-limited")
 	}
 	callback := httptest.NewRecorder()
-	r := httptest.NewRequest(http.MethodGet, "/oidc/callback?code=valid-code&state="+q.Get("state"), nil)
+	r := httptest.NewRequestWithContext(t.Context(), http.MethodGet, "/oidc/callback?code=valid-code&state="+q.Get("state"), nil)
 	r.AddCookie(start.Result().Cookies()[0])
 	router.ServeHTTP(callback, r)
 	if !strings.HasSuffix(callback.Header().Get("Location"), "oidc=complete") {
 		t.Fatal("accepted flow was blocked at callback")
 	}
 	session := httptest.NewRecorder()
-	r = httptest.NewRequest(http.MethodPost, "/oidc/session", strings.NewReader("{}"))
+	r = httptest.NewRequestWithContext(t.Context(), http.MethodPost, "/oidc/session", strings.NewReader("{}"))
 	r.AddCookie(callback.Result().Cookies()[0])
 	r.Header.Set("Origin", "https://music.example")
 	r.Header.Set("Content-Type", "application/json")
@@ -429,20 +429,20 @@ var _ = Describe("OIDC login policy and profiles", func() {
 		p = newOIDCTestProvider(GinkgoTB())
 		configureOIDCTest(p)
 		ds = persistence.New(db.Db())
-		auth.Init(ds)
+		auth.Init(GinkgoT().Context(), ds)
 	})
 
 	callback := func(o *oidcLogin) *httptest.ResponseRecorder {
 		GinkgoHelper()
 		cookie, state := startOIDC(GinkgoTB(), o, p)
-		return callbackOIDC(o, cookie, state)
+		return callbackOIDC(GinkgoT().Context(), o, cookie, state)
 	}
 
 	login := func(o *oidcLogin) map[string]any {
 		GinkgoHelper()
 		result := callback(o)
 		Expect(result.Header().Get("Location")).To(HaveSuffix("oidc=complete"))
-		session := sessionOIDC(o, result.Result().Cookies()[0], "https://music.example")
+		session := sessionOIDC(GinkgoT().Context(), o, result.Result().Cookies()[0], "https://music.example")
 		Expect(session.Code).To(Equal(http.StatusOK))
 		var payload map[string]any
 		Expect(json.Unmarshal(session.Body.Bytes(), &payload)).To(Succeed())
@@ -458,7 +458,7 @@ var _ = Describe("OIDC login policy and profiles", func() {
 				conf.Update(func(c *conf.Options) { c.OIDC.AdminGroups = []string{"admins"} })
 			}
 			w := httptest.NewRecorder()
-			newOIDCLogin(ds).start(w, httptest.NewRequest(http.MethodGet, "/music/auth/oidc/login", nil))
+			newOIDCLogin(ds).start(w, httptest.NewRequestWithContext(GinkgoT().Context(), http.MethodGet, "/music/auth/oidc/login", nil))
 			Expect(w.Code).To(Equal(http.StatusFound))
 			location, err := url.Parse(w.Header().Get("Location"))
 			Expect(err).NotTo(HaveOccurred())

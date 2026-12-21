@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"net"
 	"net/http"
 	"slices"
@@ -83,25 +84,26 @@ func doLogin(ds model.DataStore, username string, password string, w http.Respon
 		}
 	}
 
-	// Embed the backing app password in the JWT so AppPasswordVerifier can
-	// invalidate the session the moment that credential is revoked/deleted.
-	var tokenString string
-	var err error
-	if appPassID != "" {
-		tokenString, err = auth.CreateTokenWithAppPassword(user, appPassID, appPassName)
-	} else {
-		tokenString, err = auth.CreateToken(user)
-	}
+	payload, err := loginPayload(user, appPassID, appPassName, appPassSecret)
 	if err != nil {
 		_ = rest.RespondWithError(w, http.StatusInternalServerError, "Unknown error authenticating user. Please try again")
 		return
 	}
-	payload := buildAuthPayload(user, appPassSecret)
-	payload["token"] = tokenString
 	_ = rest.RespondWithJSON(w, http.StatusOK, payload)
 }
 
-func buildAuthPayload(user *model.User, subsonicPassword string) map[string]any {
+// sessionPayload is what the web UI stores to start a session: the user's auth payload and a token.
+func sessionPayload(user *model.User) (map[string]any, error) {
+	token, err := auth.CreateToken(user)
+	if err != nil {
+		return nil, err
+	}
+	payload := buildAuthPayload(user)
+	payload["token"] = token
+	return payload, nil
+}
+
+func buildAuthPayload(user *model.User) map[string]any {
 	payload := map[string]any{
 		"id":       user.ID,
 		"name":     user.Name,
@@ -121,22 +123,28 @@ func buildAuthPayload(user *model.User, subsonicPassword string) map[string]any 
 	subsonicSalt := hex.EncodeToString(bytes)
 	payload["subsonicSalt"] = subsonicSalt
 
-	// The Subsonic salt+token protocol needs a recoverable plaintext: the
-	// client echoes back md5(secret+salt), which the Subsonic middleware's
-	// matchAppPassword recomputes to validate. For an app-password login
-	// (LDAP users), the secret the client will present at /rest is that app
-	// password, so derive the token from it — otherwise the client would
-	// resend a token the middleware can't match, getting a 40 on every
-	// /rest call. Otherwise fall back to the user's main password (empty for
-	// LDAP directory logins, which can't use the Subsonic API anyway).
-	pwd := subsonicPassword
-	if pwd == "" {
-		pwd = user.Password
-	}
-	subsonicToken := md5.Sum([]byte(pwd + subsonicSalt))
+	subsonicToken := md5.Sum([]byte(user.Password + subsonicSalt))
 	payload["subsonicToken"] = hex.EncodeToString(subsonicToken[:])
 
 	return payload
+}
+
+// loginPayload is sessionPayload, plus what a login with an app password needs. The token names the
+// app password, so AppPasswordVerifier can end the session when it is revoked. The Subsonic token
+// comes from the app password, because that is the secret /rest checks for LDAP users.
+func loginPayload(user *model.User, appPassID, appPassName, appPassSecret string) (map[string]any, error) {
+	if appPassID == "" {
+		return sessionPayload(user)
+	}
+	token, err := auth.CreateTokenWithAppPassword(user, appPassID, appPassName)
+	if err != nil {
+		return nil, err
+	}
+	withSecret := *user
+	withSecret.Password = appPassSecret
+	payload := buildAuthPayload(&withSecret)
+	payload["token"] = token
+	return payload, nil
 }
 
 // tryAppPasswordLogin lets an LDAP-backed user authenticate against
@@ -405,7 +413,20 @@ func UsernameFromToken(r *http.Request) string {
 	return sub
 }
 
+// UsernameFromExtAuthHeader ignores the header on requests that another site started. The proxy derives the
+// header from a browser credential, and browsers attach it to those requests too.
 func UsernameFromExtAuthHeader(r *http.Request) string {
+	username := usernameFromExtAuthHeaderAnyOrigin(r)
+	if username != "" && isCrossOrigin(r) {
+		log.Warn(r.Context(), "Ignoring ExtAuth.UserHeader on a request started by another site", "username", username,
+			"secFetchSite", r.Header.Get("Sec-Fetch-Site"), "origin", r.Header.Get("Origin"))
+		return ""
+	}
+	return username
+}
+
+// usernameFromExtAuthHeaderAnyOrigin is only for the index page, so links from other sites still log in.
+func usernameFromExtAuthHeaderAnyOrigin(r *http.Request) string {
 	if conf.Server().ExtAuth.TrustedSources == "" {
 		return ""
 	}
@@ -424,6 +445,15 @@ func UsernameFromExtAuthHeader(r *http.Request) string {
 	}
 	log.Trace(r, "Found username in ExtAuth.UserHeader", "username", username)
 	return username
+}
+
+var crossOriginProtection = http.NewCrossOriginProtection()
+
+// isCrossOrigin checks the request as a POST, because Check passes safe methods and Subsonic writes are GETs.
+func isCrossOrigin(r *http.Request) bool {
+	post := *r
+	post.Method = http.MethodPost
+	return crossOriginProtection.Check(&post) != nil
 }
 
 func InternalAuth(r *http.Request) string {
@@ -450,7 +480,7 @@ func contextWithUser(ctx context.Context, ds model.DataStore, username string) (
 	return ctx, err
 }
 
-func authenticateRequest(ds model.DataStore, r *http.Request, findUsernameFns ...func(r *http.Request) string) (context.Context, error) {
+func authenticateRequest(ctx context.Context, ds model.DataStore, r *http.Request, findUsernameFns ...func(r *http.Request) string) (context.Context, error) {
 	var username string
 	for _, fn := range findUsernameFns {
 		username = fn(r)
@@ -462,13 +492,13 @@ func authenticateRequest(ds model.DataStore, r *http.Request, findUsernameFns ..
 		return nil, ErrUnauthenticated
 	}
 
-	return contextWithUser(r.Context(), ds, username)
+	return contextWithUser(ctx, ds, username)
 }
 
 func Authenticator(ds model.DataStore) func(next http.Handler) http.Handler {
 	return func(next http.Handler) http.Handler {
 		return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-			ctx, err := authenticateRequest(ds, r, UsernameFromConfig, UsernameFromToken, UsernameFromExtAuthHeader)
+			ctx, err := authenticateRequest(r.Context(), ds, r, UsernameFromConfig, UsernameFromToken, UsernameFromExtAuthHeader)
 			if err != nil || !tokenAllowed(ctx) {
 				_ = rest.RespondWithError(w, http.StatusUnauthorized, "Not authenticated")
 				return
@@ -586,8 +616,7 @@ func (w *refreshingWriter) Unwrap() http.ResponseWriter {
 	return w.ResponseWriter
 }
 
-// JWTRefresher updates the expiry date of the received JWT token, and adds the new one to
-// the Authorization Header.
+// JWTRefresher renews the expiry of the received JWT and returns the new token in the X-ND-Authorization header.
 func JWTRefresher(next http.Handler) http.Handler {
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		token, _, err := jwtauth.FromContext(r.Context())
@@ -605,7 +634,7 @@ func JWTRefresher(next http.Handler) http.Handler {
 func handleLoginFromHeaders(ds model.DataStore, r *http.Request) map[string]any {
 	username := UsernameFromConfig(r)
 	if username == "" {
-		username = UsernameFromExtAuthHeader(r)
+		username = usernameFromExtAuthHeaderAnyOrigin(r)
 		if username == "" {
 			return nil
 		}
@@ -615,20 +644,25 @@ func handleLoginFromHeaders(ds model.DataStore, r *http.Request) map[string]any 
 	userRepo := ds.User()
 	user, err := userRepo.FindByUsernameWithPassword(ctx, username)
 	if user == nil || err != nil {
-		log.Info(r, "User passed in header not found", "user", username)
-		// Check if this is the first user being created
-		count, _ := userRepo.CountAll(ctx)
-		isFirstUser := count == 0
-
-		newUser := model.User{
-			ID:          id.NewRandom(),
-			UserName:    username,
-			Name:        username,
-			Email:       "",
-			NewPassword: consts.PasswordAutogenPrefix + id.NewRandom(),
-			IsAdmin:     isFirstUser, // Make the first user an admin
+		if !conf.Server().AutoCreateUsers {
+			log.Warn(r, "User not found, and AutoCreateUsers is off", "user", username, err)
+			return nil
 		}
-		err := userRepo.Put(ctx, &newUser)
+		log.Info(r, "User passed in header not found", "user", username)
+		// Locked so two racing first logins cannot both become admin
+		err = ds.WithTxImmediate(func(tx model.DataStore) error {
+			count, err := tx.User().CountAll(ctx)
+			if err != nil {
+				return fmt.Errorf("counting users: %w", err)
+			}
+			return tx.User().Put(ctx, &model.User{
+				ID:          id.NewRandom(),
+				UserName:    username,
+				Name:        username,
+				NewPassword: consts.PasswordAutogenPrefix + id.NewRandom(),
+				IsAdmin:     count == 0,
+			})
+		})
 		if err != nil {
 			log.Error(r, "Could not create new user", "user", username, err)
 			return nil
@@ -646,7 +680,7 @@ func handleLoginFromHeaders(ds model.DataStore, r *http.Request) map[string]any 
 		return nil
 	}
 
-	return buildAuthPayload(user, "")
+	return buildAuthPayload(user)
 }
 
 func validateIPAgainstList(ip string, comaSeparatedList string) bool {

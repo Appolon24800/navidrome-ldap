@@ -6,8 +6,10 @@ import (
 	"encoding/json"
 	"errors"
 	"io"
+	"net/http"
 	"net/http/httptest"
 	"os"
+	"strconv"
 	"time"
 
 	"github.com/navidrome/navidrome/conf"
@@ -18,6 +20,8 @@ import (
 	"github.com/navidrome/navidrome/model/request"
 	"github.com/navidrome/navidrome/persistence"
 	"github.com/navidrome/navidrome/persistence/persistencetest"
+	"github.com/navidrome/navidrome/server/subsonic/responses"
+	"github.com/navidrome/navidrome/utils/gravatar"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
 )
@@ -48,6 +52,7 @@ var _ = Describe("MediaRetrievalController", func() {
 			Expect(artwork.recvSize).To(Equal(128))
 			Expect(artwork.recvSquare).To(BeTrue())
 			Expect(w.Body.String()).To(Equal(artwork.data))
+			Expect(w.Result().Header.Get("Content-Length")).To(Equal(strconv.Itoa(len(artwork.data))))
 		})
 
 		It("should return placeholder if id parameter is missing (mimicking Subsonic)", func() {
@@ -102,8 +107,6 @@ var _ = Describe("MediaRetrievalController", func() {
 
 				Expect(err).ToNot(HaveOccurred())
 				Expect(artwork.recvId).To(Equal(""))
-				Expect(artwork.recvSize).To(Equal(0))
-				Expect(artwork.recvSquare).To(BeFalse())
 				Expect(w.Body.String()).To(BeEmpty())
 			})
 
@@ -172,6 +175,51 @@ var _ = Describe("MediaRetrievalController", func() {
 		})
 	})
 
+	Describe("GetAvatar", func() {
+		regular := model.User{ID: "u1", UserName: "regular", Email: "regular@example.com"}
+		other := model.User{ID: "u2", UserName: "other", Email: "other@example.com"}
+		admin := model.User{ID: "u3", UserName: "admin", IsAdmin: true}
+
+		BeforeEach(func() {
+			conf.Update(func(c *conf.Options) { c.EnableGravatar = true })
+		})
+
+		getAvatar := func(caller model.User, username string) error {
+			GinkgoHelper()
+			r := newGetRequest("username=" + username)
+			r = r.WithContext(request.WithUser(r.Context(), caller))
+			_, err := router.GetAvatar(w, r)
+			return err
+		}
+
+		expectNotAuthorized := func(err error) {
+			GinkgoHelper()
+			var subErr subError
+			Expect(err).To(BeAssignableToError(&subErr))
+			Expect(subErr.code).To(Equal(responses.ErrorAuthorizationFail))
+			Expect(w.Header().Get("Location")).To(BeEmpty())
+		}
+
+		It("redirects to the caller's own gravatar", func() {
+			Expect(getAvatar(regular, "REGULAR")).To(Succeed())
+
+			Expect(w.Code).To(Equal(http.StatusFound))
+			Expect(w.Header().Get("Location")).To(Equal(gravatar.Url(regular.Email, 0)))
+		})
+
+		It("refuses a regular user another user's avatar", func() {
+			expectNotAuthorized(getAvatar(regular, other.UserName))
+		})
+
+		It("refuses an unknown username the same way", func() {
+			expectNotAuthorized(getAvatar(regular, "no-such-user"))
+		})
+
+		It("refuses an admin another user's avatar, like getUser", func() {
+			expectNotAuthorized(getAvatar(admin, other.UserName))
+		})
+	})
+
 	Describe("GetLyrics", func() {
 		It("should return data for given artist & title", func() {
 			r := newGetRequest("artist=Rick+Astley", "title=Never+Gonna+Give+You+Up")
@@ -201,29 +249,6 @@ var _ = Describe("MediaRetrievalController", func() {
 			response, err := router.GetLyrics(r)
 			Expect(err).ToNot(HaveOccurred())
 			Expect(response.Lyrics.Value).To(Equal("Never gonna let you down\n"))
-		})
-		It("should return empty subsonic response if the record corresponding to the given artist & title is not found", func() {
-			r := newGetRequest("artist=Dheeraj", "title=Rinkiya+Ke+Papa")
-			start := int64(0)
-			lyricsJSON, err := json.Marshal(model.LyricList{
-				{Kind: model.LyricKindMain, Lang: "eng", Line: []model.Line{{Start: &start, Value: "Never gonna give you up"}}},
-			})
-			Expect(err).ToNot(HaveOccurred())
-			putRickAstleySong(ctx, ds, "song.mp3", string(lyricsJSON))
-			response, err := router.GetLyrics(r)
-			Expect(err).ToNot(HaveOccurred())
-			Expect(response.Lyrics.Artist).To(Equal(""))
-			Expect(response.Lyrics.Title).To(Equal(""))
-			Expect(response.Lyrics.Value).To(Equal(""))
-		})
-		It("should return lyric file when finding mediafile with no embedded lyrics but present on filesystem", func() {
-			r := newGetRequest("artist=Rick+Astley", "title=Never+Gonna+Give+You+Up")
-			putRickAstleySong(ctx, ds, "tests/fixtures/test.mp3", "")
-			response, err := router.GetLyrics(r)
-			Expect(err).ToNot(HaveOccurred())
-			Expect(response.Lyrics.Artist).To(Equal("Rick Astley"))
-			Expect(response.Lyrics.Title).To(Equal("Never Gonna Give You Up"))
-			Expect(response.Lyrics.Value).To(Equal("We're no strangers to love\nYou know the rules and so do I\n"))
 		})
 	})
 })

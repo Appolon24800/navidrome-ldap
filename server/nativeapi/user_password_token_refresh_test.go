@@ -33,7 +33,7 @@ var _ = Describe("PUT /user/{id}: token refresh on self password change", func()
 			c.SessionTimeout = time.Hour
 		})
 		ds = persistence.New(db.Db())
-		auth.Init(ds)
+		auth.Init(ctx, ds)
 		router = server.JWTVerifier(newTestRouter(ds, nil, nil, nil))
 	})
 
@@ -44,12 +44,13 @@ var _ = Describe("PUT /user/{id}: token refresh on self password change", func()
 		token, err := auth.CreateToken(&usr)
 		Expect(err).ToNot(HaveOccurred())
 
-		body, _ := json.Marshal(map[string]any{
+		body, err := json.Marshal(map[string]any{
 			"userName":        usr.UserName,
 			"name":            usr.Name,
 			"currentPassword": "old-password",
 			"password":        "new-password",
 		})
+		Expect(err).ToNot(HaveOccurred())
 		req := createAuthenticatedRequest(http.MethodPut, "/user/"+usr.ID, bytes.NewBuffer(body), token)
 		w := httptest.NewRecorder()
 		router.ServeHTTP(w, req)

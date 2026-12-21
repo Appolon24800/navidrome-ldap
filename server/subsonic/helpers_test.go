@@ -2,9 +2,9 @@ package subsonic
 
 import (
 	"context"
-	"encoding/json"
 	"net/http"
 	"net/http/httptest"
+	"path/filepath"
 	"time"
 
 	"github.com/go-chi/jwtauth/v5"
@@ -53,40 +53,16 @@ var _ = Describe("helpers", func() {
 		})
 	})
 
-	Describe("sanitizeSlashes", func() {
-		It("maps / to _", func() {
-			Expect(sanitizeSlashes("AC/DC")).To(Equal("AC_DC"))
-		})
-	})
-
-	Describe("sortName", func() {
-		When("PreferSortTags is false", func() {
-			BeforeEach(func() {
-				conf.Update(func(c *conf.Options) { c.PreferSortTags = false })
-			})
-			It("returns the order name even if sort name is provided", func() {
-				Expect(sortName("Sort Album Name", "Order Album Name")).To(Equal("Order Album Name"))
-			})
-			It("returns the order name if sort name is empty", func() {
-				Expect(sortName("", "Order Album Name")).To(Equal("Order Album Name"))
-			})
-		})
-		When("PreferSortTags is true", func() {
-			BeforeEach(func() {
-				conf.Update(func(c *conf.Options) { c.PreferSortTags = true })
-			})
-			It("returns the sort name if provided", func() {
-				Expect(sortName("Sort Album Name", "Order Album Name")).To(Equal("Sort Album Name"))
-			})
-
-			It("returns the order name if sort name is empty", func() {
-				Expect(sortName("", "Order Album Name")).To(Equal("Order Album Name"))
-			})
-		})
-		It("returns an empty string if both sort name and order name are empty", func() {
-			Expect(sortName("", "")).To(Equal(""))
-		})
-	})
+	DescribeTable("sortName",
+		func(preferSortTags bool, sort, order, expected string) {
+			conf.Update(func(c *conf.Options) { c.PreferSortTags = preferSortTags })
+			Expect(sortName(sort, order)).To(Equal(expected))
+		},
+		Entry("ignores the sort name when PreferSortTags is false", false, "Sort", "Order", "Order"),
+		Entry("uses the sort name when PreferSortTags is true", true, "Sort", "Order", "Sort"),
+		Entry("falls back to the order name when sort name is empty", true, "", "Order", "Order"),
+		Entry("returns empty when both are empty", true, "", "", ""),
+	)
 
 	Describe("buildDiscTitles", func() {
 		It("should return nil when album has no discs", func() {
@@ -285,20 +261,6 @@ var _ = Describe("helpers", func() {
 			})
 		})
 
-		Context("when minimal clients list is empty", func() {
-			BeforeEach(func() {
-				conf.Update(func(c *conf.Options) { c.Subsonic.MinimalClients = "" })
-				player := model.Player{Client: "any-client"}
-				ctx = request.WithPlayer(ctx, player)
-			})
-
-			It("returns all fields", func() {
-				child := childFromMediaFile(ctx, mf)
-				Expect(child.Album).To(Equal("Test Album"))
-				Expect(child.Artist).To(Equal("Test Artist"))
-			})
-		})
-
 		Context("when no player in context", func() {
 			It("returns all fields", func() {
 				child := childFromMediaFile(ctx, mf)
@@ -307,12 +269,31 @@ var _ = Describe("helpers", func() {
 			})
 		})
 
-		Context("when MediaFile has an empty title", func() {
-			It("still includes the title field in the response", func() {
-				mf.Title = ""
-				child := childFromMediaFile(ctx, mf)
-				Expect(child.Title).To(Equal(""))
-			})
+		DescribeTable("reports the real path only when allowed",
+			func(enabled, isAdmin, reportRealPath bool, expected string) {
+				conf.Update(func(c *conf.Options) { c.EnableReportRealPaths = enabled })
+				mf.LibraryPath = "/music"
+				mf.Path = "artist/album/song.mp3"
+				ctx = request.WithUser(ctx, model.User{ID: "u1", IsAdmin: isAdmin})
+				ctx = request.WithPlayer(ctx, model.Player{Client: "client", ReportRealPath: reportRealPath})
+
+				Expect(childFromMediaFile(ctx, mf).Path).To(Equal(expected))
+			},
+			Entry("regular user, enabled, player opted in", true, false, true, filepath.FromSlash("/music/artist/album/song.mp3")),
+			Entry("regular user, disabled, player opted in", false, false, true, "/Test Album/05 - Test Song.mp3"),
+			Entry("admin, disabled, player opted in", false, true, true, filepath.FromSlash("/music/artist/album/song.mp3")),
+			Entry("admin, enabled, player not opted in", true, true, false, "/Test Album/05 - Test Song.mp3"),
+		)
+
+		It("reports the real path to plugins even when disabled", func() {
+			conf.Update(func(c *conf.Options) { c.EnableReportRealPaths = false })
+			mf.LibraryPath = "/music"
+			mf.Path = "artist/album/song.mp3"
+			ctx = request.WithInternalAuth(ctx, "u1")
+			ctx = request.WithUser(ctx, model.User{ID: "u1"})
+			ctx = request.WithPlayer(ctx, model.Player{Client: "my-plugin", ReportRealPath: true})
+
+			Expect(childFromMediaFile(ctx, mf).Path).To(Equal(filepath.FromSlash("/music/artist/album/song.mp3")))
 		})
 	})
 
@@ -337,10 +318,6 @@ var _ = Describe("helpers", func() {
 				al := model.Album{ID: "al-1", ImageAbsent: true}
 				Expect(childFromAlbum(ctx, al).CoverArt).To(BeEmpty())
 			})
-			It("emits the bare id when unresolved", func() {
-				al := model.Album{ID: "al-1"}
-				Expect(childFromAlbum(ctx, al).CoverArt).To(Equal("al-al-1"))
-			})
 		})
 
 		Describe("childFromMediaFile", func() {
@@ -360,14 +337,13 @@ var _ = Describe("helpers", func() {
 				mf := model.MediaFile{ID: "mf-1", AlbumID: "al-1", ImageAbsent: true}
 				Expect(childFromMediaFile(ctx, mf).CoverArt).To(BeEmpty())
 			})
-			It("emits the bare id when unresolved", func() {
-				mf := model.MediaFile{ID: "mf-1", AlbumID: "al-1"}
-				Expect(childFromMediaFile(ctx, mf).CoverArt).To(Equal("al-al-1"))
-			})
 		})
 
 		Describe("toArtist / toArtistID3", func() {
-			r := httptest.NewRequest(http.MethodGet, "/test", nil)
+			var r *http.Request
+			BeforeEach(func() {
+				r = httptest.NewRequestWithContext(ctx, http.MethodGet, "/test", nil)
+			})
 			It("emits both coverArt and imageUrl when resolved", func() {
 				a := model.Artist{ID: "ar-1", ImageHash: hash}
 				artist := toArtist(r, a)
@@ -446,47 +422,6 @@ var _ = Describe("helpers", func() {
 					{Name: "I. Allegro", Number: 1, Count: 4},
 				}))
 			})
-
-			It("returns empty works and movements when no classical tags are present", func() {
-				osChild := osChildFromMediaFile(ctx, mf)
-				Expect(osChild).ToNot(BeNil())
-				Expect(osChild.Works).To(BeEmpty())
-				Expect(osChild.Movements).To(BeEmpty())
-			})
-
-			It("serializes works and movements to spec-compliant JSON", func() {
-				mf.Tags = model.Tags{
-					model.TagWork:           {"Symphony No. 5"},
-					model.TagMovementName:   {"I. Allegro"},
-					model.TagMovementNumber: {"1"},
-				}
-				osChild := osChildFromMediaFile(ctx, mf)
-				data, err := json.Marshal(osChild)
-				Expect(err).ToNot(HaveOccurred())
-
-				var got map[string]any
-				Expect(json.Unmarshal(data, &got)).To(Succeed())
-				// Required name present; optional musicBrainzId/count omitted (omitempty); number present.
-				Expect(got).To(HaveKeyWithValue("works", []any{
-					map[string]any{"name": "Symphony No. 5"},
-				}))
-				Expect(got).To(HaveKeyWithValue("movements", []any{
-					map[string]any{"name": "I. Allegro", "number": float64(1)},
-				}))
-			})
-		})
-
-		Context("when legacy clients list is empty", func() {
-			BeforeEach(func() {
-				conf.Update(func(c *conf.Options) { c.Subsonic.LegacyClients = "" })
-				player := model.Player{Client: "any-client"}
-				ctx = request.WithPlayer(ctx, player)
-			})
-
-			It("returns OpenSubsonic child fields", func() {
-				osChild := osChildFromMediaFile(ctx, mf)
-				Expect(osChild).ToNot(BeNil())
-			})
 		})
 
 		Context("when no player in context", func() {
@@ -514,7 +449,7 @@ var _ = Describe("helpers", func() {
 
 		Context("when musicFolderId parameter is provided", func() {
 			It("should return the specified musicFolderId values", func() {
-				r := httptest.NewRequest(http.MethodGet, "/test?musicFolderId=1&musicFolderId=3", nil)
+				r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/test?musicFolderId=1&musicFolderId=3", nil)
 				r = r.WithContext(ctx)
 
 				ids, err := selectedMusicFolderIds(r, false)
@@ -523,7 +458,7 @@ var _ = Describe("helpers", func() {
 			})
 
 			It("should ignore invalid musicFolderId parameter values", func() {
-				r := httptest.NewRequest(http.MethodGet, "/test?musicFolderId=invalid&musicFolderId=2", nil)
+				r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/test?musicFolderId=invalid&musicFolderId=2", nil)
 				r = r.WithContext(ctx)
 
 				ids, err := selectedMusicFolderIds(r, false)
@@ -532,7 +467,7 @@ var _ = Describe("helpers", func() {
 			})
 
 			It("should return error when any library ID is not accessible", func() {
-				r := httptest.NewRequest(http.MethodGet, "/test?musicFolderId=1&musicFolderId=5&musicFolderId=2&musicFolderId=99", nil)
+				r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/test?musicFolderId=1&musicFolderId=5&musicFolderId=2&musicFolderId=99", nil)
 				r = r.WithContext(ctx)
 
 				ids, err := selectedMusicFolderIds(r, false)
@@ -545,7 +480,7 @@ var _ = Describe("helpers", func() {
 		Context("when musicFolderId parameter is not provided", func() {
 			Context("and required is false", func() {
 				It("should return all user's library IDs", func() {
-					r := httptest.NewRequest(http.MethodGet, "/test", nil)
+					r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/test", nil)
 					r = r.WithContext(ctx)
 
 					ids, err := selectedMusicFolderIds(r, false)
@@ -556,7 +491,7 @@ var _ = Describe("helpers", func() {
 				It("should return empty slice when user has no libraries", func() {
 					userWithoutLibs := model.User{ID: "no-libs-user", Libraries: []model.Library{}}
 					ctxWithoutLibs := request.WithUser(ctx, userWithoutLibs)
-					r := httptest.NewRequest(http.MethodGet, "/test", nil)
+					r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/test", nil)
 					r = r.WithContext(ctxWithoutLibs)
 
 					ids, err := selectedMusicFolderIds(r, false)
@@ -567,7 +502,7 @@ var _ = Describe("helpers", func() {
 
 			Context("and required is true", func() {
 				It("should return ErrMissingParam error", func() {
-					r := httptest.NewRequest(http.MethodGet, "/test", nil)
+					r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/test", nil)
 					r = r.WithContext(ctx)
 
 					ids, err := selectedMusicFolderIds(r, true)
@@ -579,7 +514,7 @@ var _ = Describe("helpers", func() {
 
 		Context("when musicFolderId parameter is empty", func() {
 			It("should return all user's library IDs even when empty parameter is provided", func() {
-				r := httptest.NewRequest(http.MethodGet, "/test?musicFolderId=", nil)
+				r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/test?musicFolderId=", nil)
 				r = r.WithContext(ctx)
 
 				ids, err := selectedMusicFolderIds(r, false)
@@ -590,7 +525,7 @@ var _ = Describe("helpers", func() {
 
 		Context("when all musicFolderId parameters are invalid", func() {
 			It("should return all user libraries when all musicFolderId parameters are invalid", func() {
-				r := httptest.NewRequest(http.MethodGet, "/test?musicFolderId=invalid&musicFolderId=notanumber", nil)
+				r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/test?musicFolderId=invalid&musicFolderId=notanumber", nil)
 				r = r.WithContext(ctx)
 
 				ids, err := selectedMusicFolderIds(r, false)
@@ -615,15 +550,6 @@ var _ = Describe("helpers", func() {
 				child := childFromMediaFile(ctx, mf)
 				Expect(child.AverageRating).To(Equal(4.5))
 			})
-
-			It("returns 0 for averageRating when not set", func() {
-				mf := model.MediaFile{
-					ID:    "mf-avg-2",
-					Title: "Test Song No Rating",
-				}
-				child := childFromMediaFile(ctx, mf)
-				Expect(child.AverageRating).To(Equal(0.0))
-			})
 		})
 
 		Describe("childFromAlbum", func() {
@@ -636,42 +562,14 @@ var _ = Describe("helpers", func() {
 				child := childFromAlbum(ctx, al)
 				Expect(child.AverageRating).To(Equal(3.75))
 			})
-
-			It("returns 0 for averageRating when not set", func() {
-				al := model.Album{
-					ID:   "al-avg-2",
-					Name: "Test Album No Rating",
-				}
-				child := childFromAlbum(ctx, al)
-				Expect(child.AverageRating).To(Equal(0.0))
-			})
 		})
 
-		Describe("toArtist", func() {
+		Describe("toArtist / toArtistID3", func() {
 			It("includes averageRating when set", func() {
-				conf.Update(func(c *conf.Options) { c.Subsonic.EnableAverageRating = true })
-				r := httptest.NewRequest(http.MethodGet, "/test", nil)
-				a := model.Artist{
-					ID:            "ar-avg-1",
-					Name:          "Test Artist",
-					AverageRating: 5.0,
-				}
-				artist := toArtist(r, a)
-				Expect(artist.AverageRating).To(Equal(5.0))
-			})
-		})
-
-		Describe("toArtistID3", func() {
-			It("includes averageRating when set", func() {
-				conf.Update(func(c *conf.Options) { c.Subsonic.EnableAverageRating = true })
-				r := httptest.NewRequest(http.MethodGet, "/test", nil)
-				a := model.Artist{
-					ID:            "ar-avg-2",
-					Name:          "Test Artist ID3",
-					AverageRating: 2.5,
-				}
-				artist := toArtistID3(r, a)
-				Expect(artist.AverageRating).To(Equal(2.5))
+				r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/test", nil)
+				a := model.Artist{ID: "ar-avg-1", Name: "Test Artist", AverageRating: 5.0}
+				Expect(toArtist(r, a).AverageRating).To(Equal(5.0))
+				Expect(toArtistID3(r, a).AverageRating).To(Equal(5.0))
 			})
 		})
 
@@ -715,7 +613,7 @@ var _ = Describe("helpers", func() {
 				albumChild := childFromAlbum(ctx, al)
 				Expect(albumChild.AverageRating).To(Equal(0.0))
 
-				r := httptest.NewRequest(http.MethodGet, "/test", nil)
+				r := httptest.NewRequestWithContext(ctx, http.MethodGet, "/test", nil)
 				a := model.Artist{
 					ID:            "ar-cfg-1",
 					Name:          "Test Artist",

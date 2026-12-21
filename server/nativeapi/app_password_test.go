@@ -29,7 +29,7 @@ var _ = Describe("App Password API", func() {
 		// Sharing defaults to on, and its route setup needs a share service this test does not provide.
 		conf.Update(func(c *conf.Options) { c.EnableSharing = false })
 		ds = persistence.New(db.Db())
-		auth.Init(ds)
+		auth.Init(ctx, ds)
 		router = server.JWTVerifier(newTestRouter(ds, nil, nil, nil))
 
 		adminUser = model.User{ID: "admin-1", UserName: "admin", Name: "Admin", IsAdmin: true, NewPassword: "p"}

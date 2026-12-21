@@ -27,7 +27,7 @@ var _ = Describe("GET /server", func() {
 	})
 
 	get := func() (*httptest.ResponseRecorder, ServerInfo) {
-		w := serve(New(ds), httptest.NewRequest(http.MethodGet, "/api/v1/server", nil))
+		w := serve(New(ds), httptest.NewRequestWithContext(ctx, http.MethodGet, "/api/v1/server", nil))
 		var info ServerInfo
 		if w.Code == http.StatusOK {
 			ExpectWithOffset(1, json.Unmarshal(w.Body.Bytes(), &info)).To(Succeed())
@@ -39,7 +39,7 @@ var _ = Describe("GET /server", func() {
 		w, info := get()
 		Expect(w.Code).To(Equal(http.StatusOK))
 		Expect(w.Header().Get("Content-Type")).To(HavePrefix("application/json"))
-		Expect(info.Name).To(Equal("Navidrome"))
+		Expect(info.Product).To(Equal("Navidrome"))
 		Expect(info.ServerVersion).To(Equal(consts.Version))
 		Expect(info.SpecVersion).To(Equal(api.SpecVersion()))
 		Expect(info.SetupRequired).To(BeTrue())
@@ -77,7 +77,7 @@ var _ = Describe("GET /capabilities", func() {
 		Expect(w.Code).To(Equal(http.StatusUnauthorized))
 	})
 
-	It("lists core and password for any valid grant, even one with no scopes", func() {
+	It("lists the supported modules for any valid grant, even one with no scopes", func() {
 		api.setup()
 		gc := api.login([]string{})
 		Expect(gc.Grant.Scopes).To(BeEmpty())
@@ -89,6 +89,8 @@ var _ = Describe("GET /capabilities", func() {
 		Expect(caps.Core.Version).To(Equal(1))
 		Expect(caps.Password.Version).To(Equal(1))
 		Expect(caps.Grants.Version).To(Equal(1))
+		Expect(caps.Tags).To(HaveValue(HaveField("Version", 1)))
+		Expect(caps.Grouping).To(HaveValue(HaveField("Version", 1)))
 	})
 })
 

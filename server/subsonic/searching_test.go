@@ -25,7 +25,7 @@ var _ = Describe("Search", func() {
 	BeforeEach(func() {
 		ctx = GinkgoT().Context()
 		ds = persistence.New(db.Db())
-		auth.Init(ds)
+		auth.Init(ctx, ds)
 
 		router = New(ds, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil, nil)
 	})
@@ -207,6 +207,24 @@ var _ = Describe("Search", func() {
 				Expect(resp.SearchResult3).ToNot(BeNil())
 				expectResults3(resp.SearchResult3)
 			})
+
+			DescribeTable("returns nothing for a count of zero or less",
+				func(count string) {
+					r := newGetRequest("query=test", "artistCount="+count, "albumCount="+count, "songCount="+count)
+					r = r.WithContext(request.WithUser(r.Context(), model.User{
+						ID:        "user1",
+						UserName:  "testuser",
+						Libraries: []model.Library{{ID: 1}, {ID: 2}, {ID: 3}},
+					}))
+
+					resp, err := router.Search3(r)
+
+					Expect(err).ToNot(HaveOccurred())
+					expectResults3(resp.SearchResult3)
+				},
+				Entry("zero", "0"),
+				Entry("negative", "-1"),
+			)
 
 			It("should return error for inaccessible musicFolderId", func() {
 				// Test that the endpoint returns an error when user tries to access a library they don't have access to

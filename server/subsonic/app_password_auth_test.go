@@ -264,7 +264,7 @@ var _ = Describe("App Password Subsonic Auth", func() {
 		// authenticate middleware for an LDAP user with no app password
 		// in play.
 		It("accepts a JWT minted for the LDAP user", func() {
-			auth.Init(ds)
+			auth.Init(ctx, ds)
 			ldapUsr, err := ds.User().FindByUsername(ctx, ldapUser)
 			Expect(err).ToNot(HaveOccurred())
 			jwt, err := auth.CreateToken(ldapUsr)

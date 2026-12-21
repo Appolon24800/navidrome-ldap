@@ -34,7 +34,6 @@ import (
 	"github.com/navidrome/navidrome/scanner"
 	"github.com/navidrome/navidrome/server/events"
 	"github.com/navidrome/navidrome/tests"
-	"github.com/navidrome/navidrome/tests/harness"
 	"github.com/navidrome/navidrome/utils/cache"
 	. "github.com/onsi/ginkgo/v2"
 	. "github.com/onsi/gomega"
@@ -58,38 +57,11 @@ var (
 	fakeFS  *storagetest.FakeFS
 )
 
-// The go-sqlite3 singleton holds the file open for the whole suite, and Windows cannot unlink a
-// file with a live handle, so the DB cannot live in Ginkgo's per-spec TempDir.
-var suiteDBTempDir string
-
-// Migrating the schema costs ~400ms, so it runs once per suite and specs reset by truncating.
-var userTables []string
-
-var _ = BeforeSuite(func() {
-	suiteDBTempDir = GinkgoT().TempDir()
-
-	conf.Update(func(c *conf.Options) {
-		c.DbPath = filepath.Join(suiteDBTempDir, "artwork-resolution-e2e.db") + "?_journal_mode=WAL"
-		c.DataFolder = conf.NewDir(GinkgoT().TempDir())
-	})
-	db.Db().SetMaxOpenConns(1)
-	db.Init(request.WithUser(GinkgoT().Context(), model.User{ID: "admin-1", IsAdmin: true}))
-
-	var err error
-	userTables, err = persistencetest.Tables()
-	Expect(err).ToNot(HaveOccurred())
-})
-
-var _ = AfterSuite(func() {
-	db.Close(GinkgoT().Context())
-})
-
 func setupResolutionHarness() {
 	DeferCleanup(conf.SnapshotConfig())
 
 	tempDir := GinkgoT().TempDir()
 	conf.Update(func(c *conf.Options) {
-		c.DbPath = filepath.Join(suiteDBTempDir, "artwork-resolution-e2e.db") + "?_journal_mode=WAL"
 		c.DataFolder = conf.NewDir(tempDir)
 		c.MusicFolder = fakeLibPath
 		c.DevExternalScanner = false
@@ -100,16 +72,12 @@ func setupResolutionHarness() {
 	})
 
 	rctx = request.WithUser(GinkgoT().Context(), model.User{ID: "admin-1", UserName: "admin", IsAdmin: true})
-	harness.TruncateDB(userTables)
-
 	rds = persistence.New(db.Db())
 
 	adminUser := model.User{ID: "admin-1", UserName: "admin", Name: "Admin", IsAdmin: true, NewPassword: "password"}
 	Expect(rds.User().Put(rctx, &adminUser)).To(Succeed())
 
-	lib := model.Library{ID: 1, Name: "Music", Path: fakeLibPath}
-	Expect(rds.Library().Put(rctx, &lib)).To(Succeed())
-	Expect(rds.User().SetUserLibraries(rctx, adminUser.ID, []int{lib.ID})).To(Succeed())
+	persistencetest.SetLibraries(rctx, rds, fakeLibPath)
 
 	loadEmbeddedFixture()
 
@@ -118,7 +86,7 @@ func setupResolutionHarness() {
 
 	ffm := tests.NewMockFFmpeg("")
 	rstore = artwork.NewImageStore(filepath.Join(tempDir, consts.HashedArtworkFolder))
-	// size=0 requests stream originals, so this reader is never called (serving_test covers resizing).
+	// size=0 requests stream originals, so this reader is never called (artwork_test.go covers resizing).
 	imgCache := cache.NewFileCache("ArtworkResolutionE2E", "100MB", "images", 0,
 		func(context.Context, cache.Item) (io.Reader, error) {
 			return nil, errors.New("resize not exercised in e2e")

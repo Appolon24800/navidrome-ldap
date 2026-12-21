@@ -18,7 +18,7 @@ func TestAbsoluteSessionDeadline(t *testing.T) {
 	persistencetest.Init(t)
 	t.Cleanup(conf.SnapshotConfig())
 	conf.Update(func(c *conf.Options) { c.SessionTimeout = 24 * time.Hour })
-	auth.Init(persistence.New(db.Db()))
+	auth.Init(t.Context(), persistence.New(db.Db()))
 	deadline := time.Now().Add(time.Hour).Truncate(time.Second)
 	token, err := auth.CreateTokenWithDeadline(&model.User{ID: "user", UserName: "alice"}, deadline)
 	if err != nil {

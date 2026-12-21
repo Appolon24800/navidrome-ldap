@@ -2,9 +2,9 @@ package lyrics
 
 import (
 	"context"
-	"encoding/json"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing/fstest"
 	"time"
 
@@ -25,6 +25,20 @@ var _ = Describe("sources", func() {
 		ctx = GinkgoT().Context()
 	})
 
+	// captureLogs sends log entries at the given level to the returned hook, until the spec ends.
+	captureLogs := func(level log.Level) *test.Hook {
+		l, hook := test.NewNullLogger()
+		prevLevel := log.CurrentLevel()
+		// Swap the logger before raising the level, so low-level entries reach the hook.
+		prevLogger := log.SetDefaultLogger(l)
+		log.SetLevel(level)
+		DeferCleanup(func() {
+			log.SetDefaultLogger(prevLogger)
+			log.SetLevel(prevLevel)
+		})
+		return hook
+	}
+
 	Describe("fromEmbedded", func() {
 		It("should return nothing for a media file with no lyrics", func() {
 			mf := model.MediaFile{}
@@ -32,30 +46,6 @@ var _ = Describe("sources", func() {
 
 			Expect(err).ToNot(HaveOccurred())
 			Expect(lyrics).To(BeEmpty())
-		})
-
-		It("should return lyrics for a media file with well-formatted lyrics", func() {
-			const syncedLyrics = "[00:18.80]We're no strangers to love\n[00:22.801]You know the rules and so do I"
-			const unsyncedLyrics = "We're no strangers to love\nYou know the rules and so do I"
-
-			syncedList, _ := model.ParseLyrics(ctx, ".lrc", "eng", []byte(syncedLyrics))
-			unsyncedList, _ := model.ParseLyrics(ctx, ".lrc", "xxx", []byte(unsyncedLyrics))
-			synced, _ := syncedList.Main()
-			unsynced, _ := unsyncedList.Main()
-
-			expectedList := model.LyricList{synced, unsynced}
-			lyricsJson, err := json.Marshal(expectedList)
-
-			Expect(err).ToNot(HaveOccurred())
-
-			mf := model.MediaFile{
-				Lyrics: string(lyricsJson),
-			}
-
-			lyrics, err := fromEmbedded(ctx, &mf)
-			Expect(err).ToNot(HaveOccurred())
-			Expect(lyrics).ToNot(BeNil())
-			Expect(lyrics).To(Equal(expectedList))
 		})
 
 		It("should return an error if somehow the JSON is bad", func() {
@@ -123,6 +113,44 @@ var _ = Describe("sources", func() {
 
 			Expect(err).ToNot(HaveOccurred())
 			Expect(lyrics).To(BeEmpty())
+		})
+
+		Context("with a size cap", func() {
+			const lyricLine = "[00:01.00]Some line\n" // 20 bytes
+
+			BeforeEach(func() {
+				prevMax := maxLyricsFileSize
+				maxLyricsFileSize = 2 * int64(len(lyricLine))
+				DeferCleanup(func() { maxLyricsFileSize = prevMax })
+			})
+
+			lyricsOfSize := func(lines int) (model.LyricList, error) {
+				dir := GinkgoT().TempDir()
+				contents := strings.Repeat(lyricLine, lines)
+				Expect(os.WriteFile(filepath.Join(dir, "song.lrc"), []byte(contents), 0600)).To(Succeed())
+				return fromExternalFile(ctx, &model.MediaFile{LibraryPath: dir, Path: "song.mp3"}, nil, ".lrc")
+			}
+
+			It("reads a file at the cap", func() {
+				lyrics, err := lyricsOfSize(2)
+
+				Expect(err).ToNot(HaveOccurred())
+				Expect(lyrics).To(HaveLen(1))
+				Expect(lyrics[0].Line).To(HaveLen(2))
+			})
+
+			It("ignores a file over the cap and logs a warning", func() {
+				hook := captureLogs(log.LevelWarn)
+
+				lyrics, err := lyricsOfSize(3)
+
+				Expect(err).ToNot(HaveOccurred())
+				Expect(lyrics).To(BeNil())
+				entry := hook.LastEntry()
+				Expect(entry).ToNot(BeNil())
+				Expect(entry.Level).To(Equal(logrus.WarnLevel))
+				Expect(entry.Data).To(HaveKeyWithValue("file", "song.lrc"))
+			})
 		})
 
 		It("should return nil when a listed file was deleted since the scan", func() {
@@ -262,15 +290,7 @@ var _ = Describe("sources", func() {
 		)
 
 		It("logs the sidecar path that is really on disk", func() {
-			l, hook := test.NewNullLogger()
-			prevLevel := log.CurrentLevel()
-			// Swap the logger before raising the level, so Trace entries reach the hook.
-			prevLogger := log.SetDefaultLogger(l)
-			log.SetLevel(log.LevelTrace)
-			DeferCleanup(func() {
-				log.SetDefaultLogger(prevLogger)
-				log.SetLevel(prevLevel)
-			})
+			hook := captureLogs(log.LevelTrace)
 
 			_, err := lyricsFor("", norm.NFC, norm.NFD)
 

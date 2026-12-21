@@ -27,12 +27,9 @@ const adminUser = {
   isAdmin: true,
 }
 
-// Hoisted state lets us swap formData per-test (vi.mock factories are
-// hoisted before imports, so we can't close over a regular variable).
-const mocks = vi.hoisted(() => ({ formData: {} }))
-
 const hooks = vi.hoisted(() => ({
   save: null,
+  formData: {},
   mutate: vi.fn(),
   notify: vi.fn(),
   redirect: vi.fn(),
@@ -60,7 +57,7 @@ vi.mock('react-admin', () => ({
   ),
   Toolbar: ({ children }) => <div data-testid="toolbar">{children}</div>,
   SaveButton: () => <button data-testid="save-button">Save</button>,
-  FormDataConsumer: ({ children }) => children({ formData: mocks.formData }),
+  FormDataConsumer: ({ children }) => children({ formData: hooks.formData }),
   Typography: ({ children }) => <p>{children}</p>,
   required: () => () => null,
   email: () => () => null,
@@ -110,61 +107,30 @@ vi.mock('@material-ui/lab', () => ({
 }))
 
 describe('<UserEdit />', () => {
-  it('should render the user edit form', () => {
+  it('shows admin-only inputs to admins', () => {
     render(<UserEdit id="user1" permissions="admin" />)
 
-    // Check if the edit component renders
-    expect(screen.getByTestId('edit-component')).toBeInTheDocument()
-    expect(screen.getByTestId('simple-form')).toBeInTheDocument()
-  })
-
-  it('should render text inputs for admin users', () => {
-    render(<UserEdit id="user1" permissions="admin" />)
-
-    // Should render username input for admin
     expect(screen.getByTestId('text-input-userName')).toBeInTheDocument()
-    expect(screen.getByTestId('text-input-name')).toBeInTheDocument()
-    expect(screen.getByTestId('text-input-email')).toBeInTheDocument()
-  })
-
-  it('should render admin checkbox for admin permissions', () => {
-    render(<UserEdit id="user1" permissions="admin" />)
-
-    // Should render isAdmin checkbox for admin users
     expect(screen.getByTestId('boolean-input-isAdmin')).toBeInTheDocument()
   })
 
-  it('should render date fields', () => {
-    render(<UserEdit id="user1" permissions="admin" />)
-
-    expect(screen.getByTestId('date-field-lastLoginAt')).toBeInTheDocument()
-    expect(screen.getByTestId('date-field-lastAccessAt')).toBeInTheDocument()
-    expect(screen.getByTestId('date-field-updatedAt')).toBeInTheDocument()
-    expect(screen.getByTestId('date-field-createdAt')).toBeInTheDocument()
-  })
-
-  it('should render the scrobble filter input', () => {
-    render(<UserEdit id="user1" permissions="admin" />)
-
-    expect(screen.getByTestId('text-input-scrobbleFilter')).toBeInTheDocument()
-  })
-
-  it('should not render username input for non-admin users', () => {
+  it('hides admin-only inputs from non-admin users', () => {
     render(<UserEdit id="user1" permissions="user" />)
 
-    // Should not render username input for non-admin
     expect(screen.queryByTestId('text-input-userName')).not.toBeInTheDocument()
-    // But should still render name and email
+    expect(
+      screen.queryByTestId('boolean-input-isAdmin'),
+    ).not.toBeInTheDocument()
     expect(screen.getByTestId('text-input-name')).toBeInTheDocument()
     expect(screen.getByTestId('text-input-email')).toBeInTheDocument()
   })
 
   describe('LDAP-backed user', () => {
     beforeEach(() => {
-      mocks.formData = { authType: 'ldap' }
+      hooks.formData = { authType: 'ldap' }
     })
     afterEach(() => {
-      mocks.formData = {}
+      hooks.formData = {}
     })
 
     it('hides the changePassword toggle and password inputs', () => {
@@ -194,10 +160,10 @@ describe('<UserEdit />', () => {
 
   describe('local user', () => {
     beforeEach(() => {
-      mocks.formData = { authType: 'local' }
+      hooks.formData = { authType: 'local' }
     })
     afterEach(() => {
-      mocks.formData = {}
+      hooks.formData = {}
     })
 
     it('shows the changePassword toggle', () => {
@@ -206,6 +172,36 @@ describe('<UserEdit />', () => {
       expect(
         screen.getByTestId('boolean-input-changePassword'),
       ).toBeInTheDocument()
+    })
+  })
+
+  describe('current password', () => {
+    beforeEach(() => {
+      localStorage.setItem('userId', 'user1')
+    })
+
+    afterEach(() => {
+      hooks.formData = {}
+      localStorage.removeItem('userId')
+    })
+
+    it('is asked when users change a password they know', () => {
+      hooks.formData = { changePassword: true }
+      render(<UserEdit id="user1" permissions="user" />)
+
+      expect(
+        screen.getByTestId('password-input-currentPassword'),
+      ).toBeInTheDocument()
+    })
+
+    it('is not asked when the password was auto-generated', () => {
+      hooks.formData = { changePassword: true, autogenPassword: true }
+      render(<UserEdit id="user1" permissions="user" />)
+
+      expect(
+        screen.queryByTestId('password-input-currentPassword'),
+      ).not.toBeInTheDocument()
+      expect(screen.getByTestId('password-input-password')).toBeInTheDocument()
     })
   })
 

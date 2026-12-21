@@ -99,6 +99,9 @@ func runNavidrome(parentCtx context.Context) error {
 	g.Go(startArtworkWorker(ctx, artworkWorker))
 	g.Go(scheduleArtworkHousekeeping(ctx, artworkWorker))
 	g.Go(runInitialScan(ctx))
+	if conf.Server().DevAPIv1 {
+		g.Go(syncBrowsableTags(ctx))
+	}
 	if conf.Server().Scanner.Enabled {
 		g.Go(startScanWatcher(ctx))
 		g.Go(schedulePeriodicScan(ctx))
@@ -111,6 +114,16 @@ func runNavidrome(parentCtx context.Context) error {
 		return err
 	}
 	return nil
+}
+
+// syncBrowsableTags runs only in the server, because CLI commands can run with different tag settings.
+func syncBrowsableTags(ctx context.Context) func() error {
+	return func() error {
+		if err := CreateDataStore().Tag().SyncBrowsableTags(ctx); err != nil {
+			log.Error(ctx, "Error indexing browsable tags. Some tag values may be missing", err)
+		}
+		return nil
+	}
 }
 
 // mainContext returns a context that is cancelled when the process receives a signal to exit.
@@ -152,7 +165,7 @@ func startServer(ctx context.Context) func() error {
 			a.MountRouter("Profiling", "/debug", profilerHandler())
 		}
 		if strings.HasPrefix(conf.Server().UILoginBackgroundURL, "/") {
-			a.MountRouter("Background images", conf.Server().UILoginBackgroundURL, backgrounds.NewHandler())
+			a.MountRouter("Background images", conf.Server().UILoginBackgroundURL, backgrounds.NewHandler(ctx))
 		}
 		return a.Run(ctx, conf.Server().Address, conf.Server().Port, conf.Server().TLSCert, conf.Server().TLSKey)
 	}

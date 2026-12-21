@@ -60,8 +60,9 @@ func requestLogger(next http.Handler) http.Handler {
 			safeHeaders := r.Header.Clone()
 			// Cookies can carry session credentials and the OIDC handoff handle.
 			safeHeaders.Del("Cookie")
-			headers, _ := json.Marshal(safeHeaders)
-			logArgs = append(logArgs, "header", string(headers))
+			if headers, err := json.Marshal(safeHeaders); err == nil {
+				logArgs = append(logArgs, "header", string(headers))
+			}
 		} else if log.IsGreaterOrEqualTo(log.LevelDebug) {
 			logArgs = append(logArgs, "userAgent", r.UserAgent())
 		}
@@ -180,10 +181,10 @@ func clientUniqueIDMiddleware(next http.Handler) http.Handler {
 }
 
 // realIPMiddleware resolves the request's client IP into the context, where it can be read with
-// middleware.GetClientIP, and mirrors it into RemoteAddr for logging and player registration.
+// middleware.GetClientIP, and mirrors it into RemoteAddr for logging and Jellyfin's network check.
 // Forwarding headers are only honoured when the peer is listed in ExtAuth.TrustedSources, so that
-// a client cannot pick its own identity and evade controls keyed on it. The peer address is kept
-// in the context as request.ReverseProxyIp.
+// a client cannot pick its own identity and evade controls keyed on it. When TrustedSources is set,
+// the peer address is kept in the context as request.ReverseProxyIp.
 func realIPMiddleware(next http.Handler) http.Handler {
 	trusted := conf.Server().ExtAuth.TrustedSources
 	fromPeer := middleware.ClientIPFromRemoteAddr(next)
@@ -198,13 +199,13 @@ func realIPMiddleware(next http.Handler) http.Handler {
 		xff = middleware.ClientIPFromXFF(prefixes...)
 	}
 
-	// Last match wins, so this order reproduces RealIP's precedence: True-Client-IP, X-Real-IP,
-	// X-Forwarded-For, peer. Only X-Forwarded-For is checked against the trusted list.
+	// Last match wins, so the trusted-list-checked X-Forwarded-For beats X-Real-IP and
+	// True-Client-IP, which proxies such as Caddy pass through from the client unchanged.
 	fromProxy := chi.Chain(
 		middleware.ClientIPFromRemoteAddr,
-		xff,
 		middleware.ClientIPFromHeader("X-Real-IP"),
 		middleware.ClientIPFromHeader("True-Client-IP"),
+		xff,
 	).Handler(mirrorClientIP(next))
 
 	dispatch := http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
