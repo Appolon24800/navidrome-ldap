@@ -3,6 +3,10 @@ on:
   push:
     branches: [master]
   workflow_call:
+    inputs:
+      ref:
+        description: Commit to build. A called workflow otherwise gets the commit its caller started from.
+        type: string
 
 jobs:
   build:
@@ -11,6 +15,8 @@ jobs:
       packages: write
     steps:
       - uses: actions/checkout@v4
+        with:
+          ref: ${{ inputs.ref || github.sha }}
       - uses: docker/setup-buildx-action@v3
       - uses: docker/login-action@v3
         with:
@@ -22,4 +28,4 @@ jobs:
           push: true
           tags: |
             ghcr.io/appolon24800/navidrome-ldap:latest
-            ghcr.io/appolon24800/navidrome-ldap:${{ github.sha }}
+            ghcr.io/appolon24800/navidrome-ldap:${{ inputs.ref || github.sha }}

@@ -85,3 +85,21 @@ Decisions:
   validators and viper defaults now live in `conf/ldap.go` and `conf/oidc.go`.
   The fork's footprint in `conf/configuration.go` is seven lines, so upstream
   edits to that file merge on their own.
+
+## Revision 2026-12-22
+
+Every run from 2026-11-28 conflicted. On 2026-12-22 the fork was 146 commits
+behind upstream, with 15 conflicted paths.
+
+- **Upstream's CI files no longer block the sync.** The workflow keeps the files
+  under `.github` that the fork deleted deleted, and leaves out the workflows
+  upstream adds. Every other conflict still needs a person.
+- **The image is built from the merge.** A called workflow checks out the commit
+  its caller started from, so the sync of 2026-09-18 published an image of the
+  commit before its merge. `docker.yml` now takes the commit to build.
+- **Scanner specs get five attempts.** Upstream stores times in milliseconds
+  since `3c59abb9`, and some of its scanner specs fail at random when two events
+  fall in the same millisecond. They fail as often without the fork's changes.
+- **Fork migrations keep the date of the upstream change they follow.** goose
+  refuses to start when upstream adds a migration older than the last one
+  applied, so a fork migration must not be newer than upstream's latest.

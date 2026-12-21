@@ -24,6 +24,7 @@ jobs:
     timeout-minutes: 60
     outputs:
       pushed: ${{ steps.push.outputs.pushed }}
+      sha: ${{ steps.push.outputs.sha }}
     env:
       # Identifies the single issue that reports a sync needing manual work.
       SYNC_ISSUE_MARKER: '<!-- navidrome-ldap:sync-upstream -->'
@@ -66,8 +67,26 @@ jobs:
           fi
 
           # --no-commit keeps a clean merge uncommitted, so nothing is committed before the tests pass.
-          if ! git merge --no-ff --no-commit navidrome/master > "$RUNNER_TEMP/merge.log" 2>&1; then
-            git diff --name-only --diff-filter=U > "$RUNNER_TEMP/conflicts.txt"
+          if ! git merge --no-ff --no-commit navidrome/master > "$RUNNER_TEMP/merge.log" 2>&1 &&
+            ! git rev-parse -q --verify MERGE_HEAD > /dev/null; then
+            cat "$RUNNER_TEMP/merge.log"
+            exit 1
+          fi
+
+          # The fork runs only its own workflows. Keep upstream's CI files that it deleted deleted, although
+          # upstream still edits them, and leave out the workflows upstream adds. No other conflict is resolved here.
+          {
+            git diff --name-only --diff-filter=U -- .github .octocov.yml
+            git diff --name-only --cached --diff-filter=A HEAD -- '.github/workflows/*.yml' '.github/workflows/*.yaml'
+          } | sort -u | while IFS= read -r file; do
+            if ! git cat-file -e "HEAD:$file" 2> /dev/null; then
+              echo "Leaving out upstream's $file"
+              git rm -qf -- "$file"
+            fi
+          done
+
+          git diff --name-only --diff-filter=U > "$RUNNER_TEMP/conflicts.txt"
+          if [ -s "$RUNNER_TEMP/conflicts.txt" ]; then
             git merge --abort
             echo "status=conflict" >> "$GITHUB_OUTPUT"
             {
@@ -99,7 +118,10 @@ jobs:
           set -o pipefail
           {
             (cd ui && npm ci)
-            make build test test-js
+            make build test-js
+            make test PKG="$(go list ./... | grep -v '/scanner$' | tr '\n' ' ')"
+            # Some upstream scanner specs fail at random when two events fall in the same millisecond.
+            make test PKG="./scanner -ginkgo.flake-attempts=5"
             ./contrib/ldap-oidc-e2e/run.sh ./navidrome
           } 2>&1 | tee "$RUNNER_TEMP/verify.log"
 
@@ -122,9 +144,10 @@ jobs:
         if: steps.merge.outputs.status == 'merged' && steps.verify.outcome == 'success'
         run: |
           set -euo pipefail
-          git commit --no-edit
+          git commit --no-edit --cleanup=strip
           git push
           echo "pushed=true" >> "$GITHUB_OUTPUT"
+          echo "sha=$(git rev-parse HEAD)" >> "$GITHUB_OUTPUT"
 
       - name: Open or update the issue for a blocked sync
         id: report
@@ -164,6 +187,7 @@ jobs:
               '```sh',
               'git fetch https://github.com/navidrome/navidrome.git master',
               'git merge FETCH_HEAD',
+              '# Delete the upstream workflows it brings back, the fork runs only docker.yml and sync.yml',
               '# Fix the conflicts or the failing checks, keeping the LDAP and OIDC behavior of the fork',
               'make build test test-js',
               'contrib/ldap-oidc-e2e/run.sh ./navidrome',
@@ -212,6 +236,8 @@ jobs:
     needs: sync
     if: needs.sync.outputs.pushed == 'true'
     uses: ./.github/workflows/docker.yml
+    with:
+      ref: ${{ needs.sync.outputs.sha }}
     permissions:
       contents: read
       packages: write
