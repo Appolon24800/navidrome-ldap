@@ -11,7 +11,6 @@ replace github.com/rjeczalik/notify => github.com/deluan/notify v0.9.4-0.2026121
 require (
 	github.com/andybalholm/cascadia v1.3.5
 	github.com/bmatcuk/doublestar/v4 v4.10.7
-	github.com/coreos/go-oidc/v3 v3.21.0
 	github.com/deluan/rest v1.0.1
 	github.com/deluan/sanitize v0.0.0-20241120162836-fdfd8fdfaa55
 	github.com/dexterlb/mpvipc v0.0.0-20260722094525-0cf47d745b36
@@ -27,7 +26,6 @@ require (
 	github.com/go-chi/cors v1.2.2
 	github.com/go-chi/httprate v0.16.1
 	github.com/go-chi/jwtauth/v5 v5.4.0
-	github.com/go-ldap/ldap v3.0.3+incompatible
 	github.com/go-viper/encoding/ini v0.2.0
 	github.com/go-viper/mapstructure/v2 v2.6.0
 	github.com/gohugoio/hashstructure v1.1.0
@@ -65,7 +63,6 @@ require (
 	go.uber.org/goleak v1.3.0
 	golang.org/x/image v0.49.0
 	golang.org/x/net v0.65.0
-	golang.org/x/oauth2 v0.37.0
 	golang.org/x/sync v0.25.0
 	golang.org/x/sys v0.51.0
 	golang.org/x/term v0.49.0
@@ -88,7 +85,6 @@ require (
 	github.com/dylibso/observe-sdk/go v0.0.0-20240828172851-9145d8ad07e1 // indirect
 	github.com/ebitengine/purego v0.11.1 // indirect
 	github.com/fsnotify/fsnotify v1.10.1 // indirect
-	github.com/go-jose/go-jose/v4 v4.1.4 // indirect
 	github.com/go-logr/logr v1.4.4 // indirect
 	github.com/go-openapi/jsonpointer v0.22.5 // indirect
 	github.com/go-openapi/swag/jsonname v0.25.5 // indirect
@@ -139,7 +135,6 @@ require (
 	golang.org/x/telemetry v0.0.0-20261209163622-71384a4e5764 // indirect
 	golang.org/x/tools v0.54.0 // indirect
 	google.golang.org/protobuf v1.36.12 // indirect
-	gopkg.in/asn1-ber.v1 v1.0.0-20181015200546-f715ec2f112d // indirect
 	gopkg.in/ini.v1 v1.68.0 // indirect
 	gopkg.in/natefinch/npipe.v2 v2.0.0-20160621034901-c1b8fa8bdcce // indirect
 )
@@ -150,4 +145,14 @@ tool (
 	github.com/google/wire/cmd/wire
 	github.com/onsi/ginkgo/v2/ginkgo
 	golang.org/x/tools/cmd/goimports
+)
+
+// Fork (navidrome-ldap): kept at the end, so that upstream dependency updates merge without conflicts.
+// `go mod tidy` moves these lines into the blocks above. Move them back before you commit.
+require (
+	github.com/coreos/go-oidc/v3 v3.21.0
+	github.com/go-ldap/ldap v3.0.3+incompatible
+	golang.org/x/oauth2 v0.37.0
+	github.com/go-jose/go-jose/v4 v4.1.4 // indirect
+	gopkg.in/asn1-ber.v1 v1.0.0-20181015200546-f715ec2f112d // indirect
 )
