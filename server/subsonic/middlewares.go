@@ -162,9 +162,11 @@ func authenticate(ds model.DataStore) func(next http.Handler) http.Handler {
 				// and their clients must never reach the directory, where repeated binds can lock the account.
 				if jwt == "" && (pass != "" || token != "") {
 					if usr, err = appPasswordLogin(ctx, ds, username, pass, token, salt); usr != nil || err != nil {
-						slot.release(err != nil)
 						if err != nil {
+							slot.release(authWrongSecret)
 							log.Warn(ctx, "API: Rejecting non-app-password Subsonic auth for LDAP user", "username", username, "remoteAddr", r.RemoteAddr)
+						} else {
+							slot.release(authPassed)
 						}
 						break
 					}
@@ -175,7 +177,7 @@ func authenticate(ds model.DataStore) func(next http.Handler) http.Handler {
 					keyPlayer, err = playerFromPasswordKey(ctx, ds, usr, pass)
 				}
 				invalidLogin := errors.Is(err, model.ErrNotFound) || errors.Is(err, model.ErrInvalidAuth)
-				slot.release(invalidLogin)
+				slot.release(authOutcomeOf(err))
 				switch {
 				case errors.Is(err, context.Canceled):
 					log.Debug(ctx, "API: Request canceled when authenticating", "auth", "subsonic", "username", username, "remoteAddr", r.RemoteAddr, err)
@@ -227,7 +229,7 @@ func authenticateAPIKey(ctx context.Context, ds model.DataStore, limiter *authLi
 	if err == nil {
 		usr, err = ds.User().Get(ctx, player.UserId)
 	}
-	slot.release(errors.Is(err, model.ErrNotFound))
+	slot.release(authOutcomeOf(err))
 	switch {
 	case errors.Is(err, context.Canceled):
 		return nil, nil, err
