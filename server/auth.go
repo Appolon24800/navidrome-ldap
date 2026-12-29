@@ -89,6 +89,9 @@ func doLogin(ds model.DataStore, username string, password string, w http.Respon
 		_ = rest.RespondWithError(w, http.StatusInternalServerError, "Unknown error authenticating user. Please try again")
 		return
 	}
+	if picture := auth.OIDCPicture(r.Context(), ds, user.ID); picture != "" {
+		payload["avatar"] = picture
+	}
 	_ = rest.RespondWithJSON(w, http.StatusOK, payload)
 }
 

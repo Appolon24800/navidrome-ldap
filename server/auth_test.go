@@ -246,6 +246,25 @@ var _ = Describe("Auth", func() {
 				resp = httptest.NewRecorder()
 			})
 
+			It("returns the picture of the last OIDC login after a password login", func() {
+				conf.Update(func(c *conf.Options) {
+					c.OIDC.Enabled = true
+					c.OIDC.IssuerURL = "https://id.example"
+				})
+				Expect(ds.User().Put(ctx, &model.User{ID: "pic", UserName: "picuser", NewPassword: "wordpass"})).To(Succeed())
+				key := oidcUserKey("picture", "https://id.example", "pic")
+				Expect(ds.Property().Put(ctx, key, "https://id.example/pic.png")).To(Succeed())
+				req = httptest.NewRequestWithContext(ctx, http.MethodPost, "/login", strings.NewReader(`{"username":"picuser", "password":"wordpass"}`))
+				resp = httptest.NewRecorder()
+
+				login(ds)(resp, req)
+
+				Expect(resp.Code).To(Equal(http.StatusOK))
+				var parsed map[string]any
+				Expect(json.Unmarshal(resp.Body.Bytes(), &parsed)).To(Succeed())
+				Expect(parsed).To(HaveKeyWithValue("avatar", "https://id.example/pic.png"))
+			})
+
 			It("fails if user does not exist", func() {
 				login(ds)(resp, req)
 				Expect(resp.Code).To(Equal(http.StatusUnauthorized))

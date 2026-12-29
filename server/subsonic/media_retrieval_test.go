@@ -14,6 +14,7 @@ import (
 
 	"github.com/navidrome/navidrome/conf"
 	"github.com/navidrome/navidrome/core/artwork"
+	"github.com/navidrome/navidrome/core/auth"
 	"github.com/navidrome/navidrome/core/lyrics"
 	"github.com/navidrome/navidrome/db"
 	"github.com/navidrome/navidrome/model"
@@ -205,6 +206,22 @@ var _ = Describe("MediaRetrievalController", func() {
 
 			Expect(w.Code).To(Equal(http.StatusFound))
 			Expect(w.Header().Get("Location")).To(Equal(gravatar.Url(regular.Email, 0)))
+		})
+
+		It("redirects to the picture of the last OIDC login instead of gravatar", func(ctx SpecContext) {
+			conf.Update(func(c *conf.Options) {
+				c.OIDC.Enabled = true
+				c.OIDC.IssuerURL = "https://id.example"
+			})
+			key := auth.OIDCUserKey("picture", "https://id.example", regular.ID)
+			Expect(ds.Property().Put(ctx, key, "https://id.example/regular.png")).To(Succeed())
+
+			Expect(getAvatar(regular, regular.UserName)).To(Succeed())
+			Expect(w.Header().Get("Location")).To(Equal("https://id.example/regular.png"))
+
+			w = httptest.NewRecorder()
+			Expect(getAvatar(other, other.UserName)).To(Succeed())
+			Expect(w.Header().Get("Location")).To(Equal(gravatar.Url(other.Email, 0)))
 		})
 
 		It("refuses a regular user another user's avatar", func() {

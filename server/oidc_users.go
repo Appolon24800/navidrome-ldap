@@ -2,8 +2,6 @@ package server
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"net/mail"
@@ -12,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/navidrome/navidrome/consts"
+	"github.com/navidrome/navidrome/core/auth"
 	"github.com/navidrome/navidrome/model"
 	"github.com/navidrome/navidrome/model/id"
 )
@@ -81,8 +80,7 @@ func (c oidcUserClaims) pictureURL() string {
 }
 
 func oidcUserKey(kind, issuer, value string) string {
-	hash := sha256.Sum256([]byte(issuer + "\x00" + value))
-	return "oidc." + kind + ":" + hex.EncodeToString(hash[:])
+	return auth.OIDCUserKey(kind, issuer, value)
 }
 
 // resolveUser keeps the subject bound to the same account across provider username changes.

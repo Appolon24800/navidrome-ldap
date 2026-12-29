@@ -10,6 +10,7 @@ import (
 
 	"github.com/navidrome/navidrome/conf"
 	"github.com/navidrome/navidrome/consts"
+	"github.com/navidrome/navidrome/core/auth"
 	"github.com/navidrome/navidrome/log"
 	"github.com/navidrome/navidrome/model"
 	"github.com/navidrome/navidrome/model/request"
@@ -36,6 +37,10 @@ func (api *Router) GetAvatar(w http.ResponseWriter, r *http.Request) (*responses
 	}
 	if !strings.EqualFold(username, loggedUser.UserName) {
 		return nil, newError(responses.ErrorAuthorizationFail)
+	}
+	if picture := auth.OIDCPicture(ctx, api.ds, loggedUser.ID); picture != "" {
+		http.Redirect(w, r, picture, http.StatusFound)
+		return nil, nil
 	}
 	if loggedUser.Email == "" {
 		log.Warn(ctx, "User needs an email for gravatar to work", "username", username)
